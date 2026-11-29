@@ -21,10 +21,11 @@ if (-not $nodeVersion) {
 }
 Write-Host "[1/6] Node.js detected: $nodeVersion" -ForegroundColor Green
 
-# 2. Verify required build resources
+# 2. Ensure required build resources exist (generates build\icon.ico if missing)
 $iconPath = Join-Path $ProjectRoot "build\icon.ico"
 if (-not (Test-Path $iconPath)) {
-  throw "Missing Windows icon at $iconPath"
+  Write-Host "Generating missing Windows icon at $iconPath..." -ForegroundColor Yellow
+  node scripts/deploy-win.mjs --ensure-icons-only
 }
 
 # 3. Install dependencies cleanly if node_modules is missing

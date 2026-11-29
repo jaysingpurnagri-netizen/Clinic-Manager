@@ -2,11 +2,124 @@ import { execSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 
 const rootDir = process.cwd();
 const distDir = path.join(rootDir, 'dist');
 const outDir = path.join(rootDir, 'dist-electron');
-const iconPath = path.join(rootDir, 'build', 'icon.ico');
+const buildDir = path.join(rootDir, 'build');
+const iconPath = path.join(buildDir, 'icon.ico');
+const iconPngPath = path.join(buildDir, 'icon.png');
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    c ^= buf[i];
+    for (let k = 0; k < 8; k += 1) {
+      c = (c >>> 1) ^ (c & 1 ? 0xedb88320 : 0);
+    }
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const typeBuf = Buffer.from(type, 'ascii');
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([len, typeBuf, data, crcBuf]);
+}
+
+function createClinicPngBuffer(size = 256) {
+  const raw = Buffer.alloc(size * (1 + size * 4));
+  const radius = size * 0.2;
+  const cx = size / 2;
+  const cy = size / 2;
+
+  for (let y = 0; y < size; y += 1) {
+    const rowStart = y * (1 + size * 4);
+    raw[rowStart] = 0;
+    for (let x = 0; x < size; x += 1) {
+      const px = rowStart + 1 + x * 4;
+      // Rounded square background check
+      const dx = Math.max(0, Math.abs(x - cx) - (cx - radius));
+      const dy = Math.max(0, Math.abs(y - cy) - (cy - radius));
+      const inRoundedRect = dx * dx + dy * dy <= radius * radius;
+
+      if (!inRoundedRect) {
+        raw[px] = 0;
+        raw[px + 1] = 0;
+        raw[px + 2] = 0;
+        raw[px + 3] = 0;
+        continue;
+      }
+
+      // White medical cross inside teal background
+      const armHalfW = size * 0.095;
+      const armHalfL = size * 0.28;
+      const inCross =
+        (Math.abs(x - cx) <= armHalfW && Math.abs(y - cy) <= armHalfL) ||
+        (Math.abs(y - cy) <= armHalfW && Math.abs(x - cx) <= armHalfL);
+
+      if (inCross) {
+        raw[px] = 255;
+        raw[px + 1] = 255;
+        raw[px + 2] = 255;
+        raw[px + 3] = 255;
+      } else {
+        raw[px] = 13;
+        raw[px + 1] = 148;
+        raw[px + 2] = 136;
+        raw[px + 3] = 255;
+      }
+    }
+  }
+
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(size, 0);
+  ihdr.writeUInt32BE(size, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  const idat = zlib.deflateSync(raw);
+
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', idat),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+function ensureBuildIcons() {
+  fs.mkdirSync(buildDir, { recursive: true });
+  if (!fs.existsSync(iconPngPath)) {
+    const public512 = path.join(rootDir, 'public', 'pwa-512x512.png');
+    if (fs.existsSync(public512)) {
+      fs.copyFileSync(public512, iconPngPath);
+    } else {
+      fs.writeFileSync(iconPngPath, createClinicPngBuffer(256));
+    }
+    console.log(`Generated missing icon: ${iconPngPath}`);
+  }
+  if (!fs.existsSync(iconPath)) {
+    const pngBuf = createClinicPngBuffer(256);
+    const icoHeader = Buffer.alloc(22);
+    icoHeader.writeUInt16LE(0, 0); // reserved
+    icoHeader.writeUInt16LE(1, 2); // ICO type
+    icoHeader.writeUInt16LE(1, 4); // 1 image
+    icoHeader[6] = 0; // 256px width
+    icoHeader[7] = 0; // 256px height
+    icoHeader[8] = 0; // palette
+    icoHeader[9] = 0; // reserved
+    icoHeader.writeUInt16LE(1, 10); // color planes
+    icoHeader.writeUInt16LE(32, 12); // bpp
+    icoHeader.writeUInt32LE(pngBuf.length, 14);
+    icoHeader.writeUInt32LE(22, 18); // offset
+    fs.writeFileSync(iconPath, Buffer.concat([icoHeader, pngBuf]));
+    console.log(`Generated missing Windows icon: ${iconPath}`);
+  }
+}
 
 function run(cmd) {
   console.log(`\n> ${cmd}`);
@@ -37,8 +150,10 @@ function sha256File(filePath) {
 }
 
 function main() {
-  if (!fs.existsSync(iconPath)) {
-    throw new Error(`Missing Windows icon file: ${iconPath}`);
+  ensureBuildIcons();
+
+  if (process.argv.includes('--ensure-icons-only')) {
+    return;
   }
 
   console.log('1/4 Cleaning old build artifacts...');
