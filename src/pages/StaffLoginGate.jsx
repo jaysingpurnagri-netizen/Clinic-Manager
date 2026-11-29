@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Lock, Languages, Sun, Moon, Stethoscope, Delete, Settings } from 'lucide-react';
+import { Lock, Languages, Sun, Moon, Stethoscope, Delete } from 'lucide-react';
 import { translations } from '../i18n/translations';
 import { PWAInstallButton } from '../components/PWAInstallButton';
 import { ConnectedDevicesButton } from '../components/ConnectedDevicesModal';
@@ -14,7 +14,6 @@ export default function StaffLoginGate({
   deviceSummary,
   onOpenDevices,
   onLoginSuccess,
-  onOpenSetup,
 }) {
   const t = translations[lang] || translations.en;
   const [pin, setPin] = useState('');
@@ -182,22 +181,9 @@ export default function StaffLoginGate({
             {t.loginButton}
           </button>
         </form>
-
-        <div className="mt-5 pt-4 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
-          <span>{t.loginHint}</span>
-        </div>
       </div>
 
-      <div className="max-w-5xl w-full mx-auto flex items-center justify-center">
-        <button
-          type="button"
-          onClick={onOpenSetup}
-          className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-teal-600 dark:hover:text-teal-400"
-        >
-          <Settings className="w-3.5 h-3.5" />
-          <span>{t.runSetupWizardLink}</span>
-        </button>
-      </div>
+      <div className="h-4" />
     </div>
   );
 }

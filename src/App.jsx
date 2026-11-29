@@ -201,7 +201,6 @@ export default function App() {
             else if (user.role === 'PHARMACY') setActiveTab('pharmacy');
             else setActiveTab('reception');
           }}
-          onOpenSetup={() => setShowSetup(true)}
         />
         <ConnectedDevicesModal
           lang={lang}

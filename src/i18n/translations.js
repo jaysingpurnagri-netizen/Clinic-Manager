@@ -66,11 +66,10 @@ export const translations = {
     loginTitle: 'Staff Sign In',
     loginSubtitle: 'Enter your 4-digit staff PIN to access your clinic workstation.',
     loginPinLabel: 'Staff PIN',
-    loginPinPlaceholder: 'Enter PIN (Default Owner: 1234)',
+    loginPinPlaceholder: 'Enter 4-digit PIN',
     loginButton: 'Unlock Workstation',
     loginInvalidPin: 'Invalid PIN. Please check and try again.',
     loginClear: 'Clear',
-    loginHint: 'Default Owner PIN: 1234 · Doctor: 2222 · Reception: 3333 · Pharmacy: 4444',
     runSetupWizardLink: 'Edit Clinic Setup',
 
     // Reception
@@ -385,11 +384,10 @@ export const translations = {
     loginTitle: 'कर्मचारी लॉगिन',
     loginSubtitle: 'क्लिनिक कार्यप्रणाली सुरू करण्यासाठी ४-अंकी पिन टाका.',
     loginPinLabel: 'कर्मचारी पिन',
-    loginPinPlaceholder: 'पिन टाका (डीफॉल्ट मालक: 1234)',
+    loginPinPlaceholder: '४-अंकी पिन टाका',
     loginButton: 'प्रवेश करा',
     loginInvalidPin: 'चुकीचा पिन. कृपया तपासून पुन्हा प्रयत्न करा.',
     loginClear: 'साफ करा',
-    loginHint: 'डीफॉल्ट मालक पिन: 1234 · डॉक्टर: 2222 · रिसेप्शन: 3333 · फार्मसी: 4444',
     runSetupWizardLink: 'क्लिनिक सेटअप बदला',
 
     // Reception
