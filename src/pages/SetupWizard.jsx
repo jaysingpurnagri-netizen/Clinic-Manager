@@ -1,0 +1,289 @@
+import React, { useState } from 'react';
+import { Building2, Upload, Trash2, CheckCircle2, Languages, Sun, Moon } from 'lucide-react';
+import { translations } from '../i18n/translations';
+
+export default function SetupWizard({
+  lang,
+  onToggleLang,
+  darkMode,
+  onToggleDark,
+  config,
+  api,
+  onComplete,
+  onCancel,
+  showToast,
+}) {
+  const t = translations[lang] || translations.en;
+
+  const [form, setForm] = useState({
+    clinic_name_en: config?.clinic_name_en || 'Sahyadri Health Clinic',
+    clinic_name_mr: config?.clinic_name_mr || 'सह्याद्री हेल्थ क्लिनिक',
+    doctor_name_en: config?.doctor_name_en || 'Dr. Rohan Kulkarni (MBBS, MD)',
+    doctor_name_mr: config?.doctor_name_mr || 'डॉ. रोहन कुलकर्णी',
+    phone: config?.phone || '9822011223',
+    address: config?.address || 'Station Road, Pune 411001',
+    consult_fee: config?.consult_fee ?? 300,
+    avg_consult_mins: config?.avg_consult_mins ?? 10,
+    logo_data_url: config?.logo_data_url || '',
+  });
+  const [saving, setSaving] = useState(false);
+
+  const handleLogoUpload = async (e) => {
+    if (api?.isElectron && !e?.target?.files) {
+      const res = await api.uploadLogo();
+      if (res?.ok && res.dataUrl) {
+        setForm((prev) => ({ ...prev, logo_data_url: res.dataUrl }));
+      }
+      return;
+    }
+    const file = e?.target?.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setForm((prev) => ({ ...prev, logo_data_url: reader.result }));
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    if (!form.clinic_name_en.trim() || !form.doctor_name_en.trim()) {
+      showToast(t.setupValidationError, 'error');
+      return;
+    }
+    setSaving(true);
+    try {
+      const saved = await api.saveConfig({
+        ...form,
+        is_setup_complete: 1,
+      });
+      showToast(t.setupSavedToast, 'success');
+      onComplete(saved);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col justify-center py-8 px-4">
+      <div className="max-w-3xl w-full mx-auto">
+        <div className="flex items-center justify-between mb-6">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-lg bg-teal-600 text-white flex items-center justify-center">
+              <Building2 className="w-5 h-5" />
+            </div>
+            <div>
+              <h1 className="text-xl font-bold tracking-tight">{t.setupTitle}</h1>
+              <p className="text-sm text-slate-500 dark:text-slate-400">{t.setupSubtitle}</p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={onToggleLang}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              <Languages className="w-4 h-4 text-teal-600 dark:text-teal-400" />
+              <span>{t.langToggleLabel}</span>
+            </button>
+            <button
+              type="button"
+              onClick={onToggleDark}
+              aria-label={darkMode ? t.lightMode : t.darkMode}
+              className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              {darkMode ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4 text-slate-600" />}
+            </button>
+          </div>
+        </div>
+
+        <form
+          onSubmit={handleSubmit}
+          className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-6"
+        >
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-sm font-medium mb-1.5" htmlFor="clinic_name_en">
+                {t.clinicNameEnLabel}
+              </label>
+              <input
+                id="clinic_name_en"
+                type="text"
+                value={form.clinic_name_en}
+                onChange={(e) => setForm({ ...form, clinic_name_en: e.target.value })}
+                placeholder={t.clinicNameEnPlaceholder}
+                className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-teal-500"
+              />
+            </div>
+
+            <div>
+              <label className="block text-sm font-medium mb-1.5" htmlFor="clinic_name_mr">
+                {t.clinicNameMrLabel}
+              </label>
+              <input
+                id="clinic_name_mr"
+                type="text"
+                value={form.clinic_name_mr}
+                onChange={(e) => setForm({ ...form, clinic_name_mr: e.target.value })}
+                placeholder={t.clinicNameMrPlaceholder}
+                className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-teal-500"
+              />
+            </div>
+
+            <div>
+              <label className="block text-sm font-medium mb-1.5" htmlFor="doctor_name_en">
+                {t.doctorNameEnLabel}
+              </label>
+              <input
+                id="doctor_name_en"
+                type="text"
+                value={form.doctor_name_en}
+                onChange={(e) => setForm({ ...form, doctor_name_en: e.target.value })}
+                placeholder={t.doctorNameEnPlaceholder}
+                className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-teal-500"
+              />
+            </div>
+
+            <div>
+              <label className="block text-sm font-medium mb-1.5" htmlFor="doctor_name_mr">
+                {t.doctorNameMrLabel}
+              </label>
+              <input
+                id="doctor_name_mr"
+                type="text"
+                value={form.doctor_name_mr}
+                onChange={(e) => setForm({ ...form, doctor_name_mr: e.target.value })}
+                placeholder={t.doctorNameMrPlaceholder}
+                className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-teal-500"
+              />
+            </div>
+
+            <div>
+              <label className="block text-sm font-medium mb-1.5" htmlFor="clinic_phone">
+                {t.clinicPhoneLabel}
+              </label>
+              <input
+                id="clinic_phone"
+                type="text"
+                value={form.phone}
+                onChange={(e) => setForm({ ...form, phone: e.target.value })}
+                className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums focus:outline-none focus:ring-2 focus:ring-teal-500"
+              />
+            </div>
+
+            <div>
+              <label className="block text-sm font-medium mb-1.5" htmlFor="clinic_address">
+                {t.clinicAddressLabel}
+              </label>
+              <input
+                id="clinic_address"
+                type="text"
+                value={form.address}
+                onChange={(e) => setForm({ ...form, address: e.target.value })}
+                className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-teal-500"
+              />
+            </div>
+
+            <div>
+              <label className="block text-sm font-medium mb-1.5" htmlFor="consult_fee">
+                {t.consultFeeLabel}
+              </label>
+              <input
+                id="consult_fee"
+                type="number"
+                min="0"
+                value={form.consult_fee}
+                onChange={(e) => setForm({ ...form, consult_fee: Number(e.target.value) })}
+                className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums focus:outline-none focus:ring-2 focus:ring-teal-500"
+              />
+            </div>
+
+            <div>
+              <label className="block text-sm font-medium mb-1.5" htmlFor="avg_consult_mins">
+                {t.avgConsultMinsLabel}
+              </label>
+              <input
+                id="avg_consult_mins"
+                type="number"
+                min="1"
+                max="120"
+                value={form.avg_consult_mins}
+                onChange={(e) => setForm({ ...form, avg_consult_mins: Number(e.target.value) })}
+                className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums focus:outline-none focus:ring-2 focus:ring-teal-500"
+              />
+            </div>
+          </div>
+
+          <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-center gap-4">
+              {form.logo_data_url ? (
+                <img
+                  src={form.logo_data_url}
+                  alt="Clinic Logo"
+                  className="w-14 h-14 rounded-lg object-contain border border-slate-200 dark:border-slate-700 bg-white p-1"
+                />
+              ) : (
+                <div className="w-14 h-14 rounded-lg border border-dashed border-slate-300 dark:border-slate-700 flex items-center justify-center text-slate-400">
+                  <Building2 className="w-6 h-6" />
+                </div>
+              )}
+              <div>
+                <p className="text-sm font-medium">{t.clinicLogoLabel}</p>
+                <div className="flex items-center gap-2 mt-1.5">
+                  {api?.isElectron ? (
+                    <button
+                      type="button"
+                      onClick={() => handleLogoUpload()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      {t.uploadLogoBtn}
+                    </button>
+                  ) : (
+                    <label className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap">
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>{t.uploadLogoBtn}</span>
+                      <input type="file" accept="image/png,image/jpeg,image/webp" className="hidden" onChange={handleLogoUpload} />
+                    </label>
+                  )}
+                  {form.logo_data_url && (
+                    <button
+                      type="button"
+                      onClick={() => setForm({ ...form, logo_data_url: '' })}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 rounded-lg whitespace-nowrap"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      {t.removeLogoBtn}
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-3 self-end sm:self-auto">
+              {onCancel && (
+                <button
+                  type="button"
+                  onClick={onCancel}
+                  className="px-4 py-2 text-sm font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                >
+                  {t.cancel}
+                </button>
+              )}
+              <button
+                type="submit"
+                disabled={saving}
+                className="inline-flex items-center gap-2 px-5 py-2 text-sm font-semibold rounded-lg bg-teal-600 hover:bg-teal-700 text-white transition-colors whitespace-nowrap disabled:opacity-60"
+              >
+                <CheckCircle2 className="w-4 h-4" />
+                {t.completeSetupBtn}
+              </button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}

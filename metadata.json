@@ -1,0 +1,6 @@
+{
+  "name": "Clinic Manager",
+  "description": "Offline desktop & web clinic management suite with English and Marathi support, queue tokens, prescriptions, pharmacy inventory, billing, and SQLite backup.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

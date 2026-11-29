@@ -1,0 +1,446 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  Stethoscope,
+  Languages,
+  Sun,
+  Moon,
+  Tv,
+  LogOut,
+  Users,
+  ClipboardCheck,
+  Pill,
+  Receipt,
+  CalendarClock,
+  BarChart3,
+  Database,
+} from 'lucide-react';
+import { translations } from './i18n/translations';
+import { getClinicAPI } from './utils/clinicBridge';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
+import { ConnectedDevicesButton, ConnectedDevicesModal } from './components/ConnectedDevicesModal';
+import SetupWizard from './pages/SetupWizard';
+import StaffLoginGate from './pages/StaffLoginGate';
+import Reception from './pages/Reception';
+import TokenBoard from './pages/TokenBoard';
+import DoctorConsult from './pages/DoctorConsult';
+import PharmacyStock from './pages/PharmacyStock';
+import BillingCounter from './pages/BillingCounter';
+import RemindersAndSummary from './pages/RemindersAndSummary';
+import OwnerDashboard from './pages/OwnerDashboard';
+import DataSettings from './pages/DataSettings';
+import PatientLive from './pages/PatientLive';
+
+export default function App() {
+  const api = getClinicAPI();
+
+  // Strictly default to English ('en') on initial launch
+  const [lang, setLang] = useState('en');
+  const [darkMode, setDarkMode] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [config, setConfig] = useState(null);
+  const [currentUser, setCurrentUser] = useState(null);
+  const [activeTab, setActiveTab] = useState('reception');
+  const [showSetup, setShowSetup] = useState(false);
+  const [queueState, setQueueState] = useState(null);
+  const [deviceSummary, setDeviceSummary] = useState({ pc: 1, tv: 0, mobile: 0, total: 1 });
+  const [showDevices, setShowDevices] = useState(false);
+  const [toast, setToast] = useState(null);
+
+  const searchParams =
+    typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : new URLSearchParams();
+  const isTvMode = searchParams.get('tv') === '1';
+  const liveTokenParam = searchParams.get('token');
+  const autostartParam = searchParams.get('autostart') === '1';
+  const setupParam = searchParams.get('setup') === '1';
+
+  const t = translations[lang] || translations.en;
+
+  const showToast = useCallback((message, type = 'info') => {
+    setToast({ id: Date.now(), message, type });
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = setTimeout(() => setToast(null), 3500);
+    return () => clearTimeout(timer);
+  }, [toast]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (darkMode) root.classList.add('dark');
+    else root.classList.remove('dark');
+  }, [darkMode]);
+
+  const refreshQueue = useCallback(async () => {
+    const state = await api.getQueueState();
+    setQueueState(state);
+  }, [api]);
+
+  useEffect(() => {
+    let mounted = true;
+    (async () => {
+      try {
+        const [cfg, qState, netInfo] = await Promise.all([
+          api.getConfig(),
+          api.getQueueState(),
+          api.getNetworkInfo?.(),
+        ]);
+        if (!mounted) return;
+        setConfig(cfg);
+        setQueueState(qState);
+        if (netInfo?.devices) setDeviceSummary(netInfo.devices);
+        if (setupParam || (cfg && cfg.is_setup_complete === 0 && !autostartParam && !isTvMode && !liveTokenParam)) {
+          setShowSetup(true);
+        }
+        if (autostartParam) {
+          setCurrentUser({ id: 1, name: 'Clinic Owner', role: 'OWNER', pin: '1234' });
+        }
+      } finally {
+        if (mounted) setLoading(false);
+      }
+    })();
+
+    const unsubQueue = api.onQueueUpdated?.((state) => {
+      if (mounted) setQueueState(state);
+    });
+    const unsubConfig = api.onConfigUpdated?.((cfg) => {
+      if (mounted) setConfig(cfg);
+    });
+    const unsubDevices = api.onDevicesUpdated?.((summary) => {
+      if (mounted && summary) setDeviceSummary(summary);
+    });
+    return () => {
+      mounted = false;
+      unsubQueue?.();
+      unsubConfig?.();
+      unsubDevices?.();
+    };
+  }, [api, autostartParam, isTvMode, liveTokenParam, setupParam]);
+
+  const toggleLang = () => setLang((prev) => (prev === 'en' ? 'mr' : 'en'));
+  const toggleDark = () => setDarkMode((prev) => !prev);
+
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center text-sm text-slate-500 dark:text-slate-400">
+        {t.loadingText}
+      </div>
+    );
+  }
+
+  // Dedicated TV Token Display Window (?tv=1)
+  if (isTvMode) {
+    return (
+      <TokenBoard
+        lang={lang}
+        onToggleLang={toggleLang}
+        darkMode={darkMode}
+        onToggleDark={toggleDark}
+        config={config}
+        api={api}
+        queueState={queueState}
+        onRefreshQueue={refreshQueue}
+      />
+    );
+  }
+
+  // Patient Live Token Status View (?token=...)
+  if (liveTokenParam) {
+    return (
+      <PatientLive
+        lang={lang}
+        onToggleLang={toggleLang}
+        config={config}
+        queueState={queueState}
+        tokenNumber={liveTokenParam}
+        onRefreshQueue={refreshQueue}
+      />
+    );
+  }
+
+  // First-run Setup Wizard
+  if (showSetup) {
+    return (
+      <>
+        <SetupWizard
+          lang={lang}
+          onToggleLang={toggleLang}
+          darkMode={darkMode}
+          onToggleDark={toggleDark}
+          config={config}
+          api={api}
+          onComplete={(savedCfg) => {
+            setConfig(savedCfg);
+            setShowSetup(false);
+          }}
+          onCancel={config?.is_setup_complete ? () => setShowSetup(false) : null}
+          showToast={showToast}
+        />
+        {toast && <ToastBanner toast={toast} />}
+      </>
+    );
+  }
+
+  // Role-Based Staff PIN Login Gate
+  if (!currentUser) {
+    return (
+      <>
+        <StaffLoginGate
+          lang={lang}
+          onToggleLang={toggleLang}
+          darkMode={darkMode}
+          onToggleDark={toggleDark}
+          config={config}
+          api={api}
+          deviceSummary={deviceSummary}
+          onOpenDevices={() => setShowDevices(true)}
+          onLoginSuccess={(user) => {
+            setCurrentUser(user);
+            refreshQueue();
+            if (user.role === 'DOCTOR') setActiveTab('consult');
+            else if (user.role === 'PHARMACY') setActiveTab('pharmacy');
+            else setActiveTab('reception');
+          }}
+          onOpenSetup={() => setShowSetup(true)}
+        />
+        <ConnectedDevicesModal
+          lang={lang}
+          api={api}
+          open={showDevices}
+          onClose={() => setShowDevices(false)}
+          deviceSummary={deviceSummary}
+          showToast={showToast}
+        />
+        {toast && <ToastBanner toast={toast} />}
+        <OfflineIndicator lang={lang} />
+      </>
+    );
+  }
+
+  const clinicTitle =
+    lang === 'mr' ? config?.clinic_name_mr || config?.clinic_name_en : config?.clinic_name_en;
+
+  const navItems = [
+    { id: 'reception', label: t.navReception, icon: Users, roles: ['OWNER', 'RECEPTION', 'DOCTOR'] },
+    { id: 'consult', label: t.navConsult, icon: ClipboardCheck, roles: ['OWNER', 'DOCTOR'] },
+    { id: 'pharmacy', label: t.navPharmacy, icon: Pill, roles: ['OWNER', 'DOCTOR', 'PHARMACY'] },
+    { id: 'billing', label: t.navBilling, icon: Receipt, roles: ['OWNER', 'RECEPTION', 'PHARMACY'] },
+    { id: 'reminders', label: t.navReminders, icon: CalendarClock, roles: ['OWNER', 'RECEPTION', 'DOCTOR'] },
+    { id: 'analytics', label: t.navAnalytics, icon: BarChart3, roles: ['OWNER'] },
+    { id: 'settings', label: t.navSettings, icon: Database, roles: ['OWNER'] },
+  ].filter((item) => item.roles.includes(currentUser.role));
+
+  const handleOpenTv = () => {
+    if (api?.isElectron) {
+      api.openTvWindow();
+    } else {
+      window.open('?tv=1', '_blank', 'noopener,noreferrer');
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
+      {/* Compact Single-Row Top Navigation Bar (with responsive mobile tab strip < lg) */}
+      <header className="sticky top-0 z-30 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 no-print">
+        <div className="max-w-[1440px] mx-auto px-3 sm:px-4 h-14 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 shrink-0 min-w-0">
+            {config?.logo_data_url ? (
+              <img
+                src={config.logo_data_url}
+                alt={clinicTitle || t.appName}
+                className="w-8 h-8 rounded-lg object-contain bg-white border border-slate-200 dark:border-slate-700 p-0.5 shrink-0"
+              />
+            ) : (
+              <div className="w-8 h-8 rounded-lg bg-teal-600 text-white flex items-center justify-center shrink-0">
+                <Stethoscope className="w-4 h-4" />
+              </div>
+            )}
+            <span className="font-bold text-sm sm:text-base tracking-tight whitespace-nowrap truncate max-w-[160px] sm:max-w-[210px]">
+              {clinicTitle || t.appName}
+            </span>
+          </div>
+
+          <nav className="hidden lg:flex items-center gap-0.5 py-1">
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const isActive = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveTab(item.id)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                    isActive
+                      ? 'bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-300'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <Icon className="w-4 h-4" />
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <ConnectedDevicesButton
+              lang={lang}
+              deviceSummary={deviceSummary}
+              onClick={() => setShowDevices(true)}
+              compact
+            />
+            <PWAInstallButton lang={lang} compact />
+            <button
+              type="button"
+              onClick={handleOpenTv}
+              className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              <Tv className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
+              <span>{t.tvDisplayBtn}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={toggleLang}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              <Languages className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
+              <span>{t.langToggleLabel}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={toggleDark}
+              aria-label={darkMode ? t.lightMode : t.darkMode}
+              className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              {darkMode ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4 text-slate-600" />}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                api.signOut?.();
+                setCurrentUser(null);
+              }}
+              aria-label={t.signOut}
+              title={t.signOut}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 whitespace-nowrap"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">{t.signOut}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Mobile / Tablet Navigation Strip */}
+        <nav className="lg:hidden border-t border-slate-200 dark:border-slate-800 px-3 py-1.5 flex items-center gap-1 overflow-x-auto">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const isActive = activeTab === item.id;
+            return (
+              <button
+                key={`m-${item.id}`}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                  isActive
+                    ? 'bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-300'
+                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+      </header>
+
+      <main className="flex-1 max-w-[1440px] w-full mx-auto p-4 sm:p-6">
+        {activeTab === 'reception' && (
+          <Reception
+            lang={lang}
+            config={config}
+            api={api}
+            queueState={queueState}
+            onQueueChange={setQueueState}
+            showToast={showToast}
+          />
+        )}
+        {activeTab === 'consult' && (
+          <DoctorConsult
+            lang={lang}
+            config={config}
+            api={api}
+            queueState={queueState}
+            onQueueChange={setQueueState}
+            showToast={showToast}
+          />
+        )}
+        {activeTab === 'pharmacy' && (
+          <PharmacyStock lang={lang} api={api} showToast={showToast} />
+        )}
+        {activeTab === 'billing' && (
+          <BillingCounter
+            lang={lang}
+            config={config}
+            api={api}
+            onQueueChange={setQueueState}
+            showToast={showToast}
+          />
+        )}
+        {activeTab === 'reminders' && (
+          <RemindersAndSummary lang={lang} config={config} api={api} showToast={showToast} />
+        )}
+        {activeTab === 'analytics' && (
+          <OwnerDashboard
+            lang={lang}
+            config={config}
+            api={api}
+            onConfigUpdated={setConfig}
+            showToast={showToast}
+          />
+        )}
+        {activeTab === 'settings' && (
+          <DataSettings
+            lang={lang}
+            config={config}
+            api={api}
+            onOpenSetup={() => setShowSetup(true)}
+            showToast={showToast}
+          />
+        )}
+      </main>
+
+      <ConnectedDevicesModal
+        lang={lang}
+        api={api}
+        open={showDevices}
+        onClose={() => setShowDevices(false)}
+        deviceSummary={deviceSummary}
+        showToast={showToast}
+      />
+      {toast && <ToastBanner toast={toast} />}
+      <OfflineIndicator lang={lang} />
+    </div>
+  );
+}
+
+function ToastBanner({ toast }) {
+  const tone =
+    toast.type === 'error'
+      ? 'bg-red-600 text-white'
+      : toast.type === 'success'
+      ? 'bg-teal-700 text-white'
+      : 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900';
+
+  return (
+    <div
+      role="status"
+      className={`fixed bottom-5 right-5 z-50 px-4 py-2.5 rounded-lg text-sm font-medium shadow-lg no-print ${tone}`}
+    >
+      {toast.message}
+    </div>
+  );
+}

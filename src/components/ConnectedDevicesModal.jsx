@@ -1,0 +1,269 @@
+import React, { useEffect, useState } from 'react';
+import { Monitor, Tv, Smartphone, Copy, Wifi, X, Volume2, ExternalLink } from 'lucide-react';
+import QRCode from 'qrcode';
+import { translations } from '../i18n/translations';
+
+export function ConnectedDevicesButton({ lang = 'en', deviceSummary, onClick, compact = false }) {
+  const t = translations[lang] || translations.en;
+  const total = Number(deviceSummary?.total ?? 1);
+
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      title={t.devicesModalTitle}
+      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+    >
+      <span className="h-2 w-2 rounded-full bg-emerald-500 shrink-0" />
+      <Wifi className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
+      <span className={compact ? 'hidden 2xl:inline' : 'hidden sm:inline'}>{t.devicesBtnLabel}</span>
+      <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300">({total})</span>
+    </button>
+  );
+}
+
+export function ConnectedDevicesModal({ lang = 'en', api, open, onClose, deviceSummary, showToast }) {
+  const t = translations[lang] || translations.en;
+  const [netInfo, setNetInfo] = useState(null);
+  const [qrStaff, setQrStaff] = useState('');
+  const [qrTv, setQrTv] = useState('');
+
+  useEffect(() => {
+    if (!open) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
+  useEffect(() => {
+    if (!open || !api?.getNetworkInfo) return;
+    let active = true;
+    (async () => {
+      try {
+        const info = await api.getNetworkInfo();
+        if (!active) return;
+        setNetInfo(info);
+        const base = resolveShareOrigin(info);
+        const [staffPng, tvPng] = await Promise.all([
+          QRCode.toDataURL(base, { width: 156, margin: 1 }),
+          QRCode.toDataURL(`${base}/?tv=1`, { width: 156, margin: 1 }),
+        ]);
+        if (!active) return;
+        setQrStaff(staffPng);
+        setQrTv(tvPng);
+      } catch {
+        // ignore QR errors
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [open, api]);
+
+  if (!open) return null;
+
+  const baseUrl = resolveShareOrigin(netInfo);
+  const tvUrl = `${baseUrl}/?tv=1`;
+  const mobileSampleUrl = `${baseUrl}/?token=1`;
+  const liveSummary = deviceSummary || netInfo?.devices || { pc: 1, tv: 0, mobile: 0, total: 1 };
+
+  const copyText = async (text) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast?.(t.copiedToast, 'success');
+    } catch {
+      showToast?.(text, 'info');
+    }
+  };
+
+  const handleAnnounceTv = async () => {
+    const res = await api?.announceTv?.();
+    if (res?.ok) {
+      showToast?.(t.tvAnnouncedToast, 'success');
+    } else {
+      showToast?.(t.noActivePatient, 'info');
+    }
+  };
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="devices-modal-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 overflow-y-auto"
+    >
+      <div className="w-full max-w-3xl rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-xl space-y-5 my-auto">
+        <div className="flex items-start justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-4">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-400 flex items-center justify-center shrink-0">
+              <Wifi className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 id="devices-modal-title" className="text-lg font-bold">
+                {t.devicesModalTitle}
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">{t.devicesModalDesc}</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            aria-label={t.close}
+            onClick={onClose}
+            className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Live Connected Counts */}
+        <div className="grid grid-cols-3 gap-3">
+          <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex items-center gap-3">
+            <Monitor className="w-5 h-5 text-teal-600 dark:text-teal-400 shrink-0" />
+            <div>
+              <div className="text-xl font-bold font-mono tabular-nums">{liveSummary.pc ?? 1}</div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">{t.devicesPcCountLabel}</div>
+            </div>
+          </div>
+          <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex items-center gap-3">
+            <Tv className="w-5 h-5 text-teal-600 dark:text-teal-400 shrink-0" />
+            <div>
+              <div className="text-xl font-bold font-mono tabular-nums">{liveSummary.tv ?? 0}</div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">{t.devicesTvCountLabel}</div>
+            </div>
+          </div>
+          <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex items-center gap-3">
+            <Smartphone className="w-5 h-5 text-teal-600 dark:text-teal-400 shrink-0" />
+            <div>
+              <div className="text-xl font-bold font-mono tabular-nums">{liveSummary.mobile ?? 0}</div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">{t.devicesMobileCountLabel}</div>
+            </div>
+          </div>
+        </div>
+
+        {/* PC & TV Cards with QR */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3">
+            <div className="flex items-center gap-2 font-semibold text-sm">
+              <Monitor className="w-4 h-4 text-teal-600 dark:text-teal-400" />
+              <span>{t.devicesWorkstationTitle}</span>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400">{t.devicesWorkstationHint}</p>
+            <div className="flex items-center gap-3">
+              {qrStaff && (
+                <img
+                  src={qrStaff}
+                  alt="PC / Tablet QR"
+                  className="w-24 h-24 rounded-lg border border-slate-200 dark:border-slate-700 bg-white p-1 shrink-0"
+                />
+              )}
+              <div className="min-w-0 flex-1 space-y-2">
+                <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 font-mono text-xs break-all">
+                  {baseUrl}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => copyText(baseUrl)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>{t.copyLinkBtn}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3">
+            <div className="flex items-center gap-2 font-semibold text-sm">
+              <Tv className="w-4 h-4 text-teal-600 dark:text-teal-400" />
+              <span>{t.devicesTvTitle}</span>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400">{t.devicesTvHint}</p>
+            <div className="flex items-center gap-3">
+              {qrTv && (
+                <img
+                  src={qrTv}
+                  alt="Waiting Room TV QR"
+                  className="w-24 h-24 rounded-lg border border-slate-200 dark:border-slate-700 bg-white p-1 shrink-0"
+                />
+              )}
+              <div className="min-w-0 flex-1 space-y-2">
+                <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 font-mono text-xs break-all">
+                  {tvUrl}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => copyText(tvUrl)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>{t.copyLinkBtn}</span>
+                  </button>
+                  <a
+                    href={tvUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>{t.tvDisplayBtn}</span>
+                  </a>
+                  <button
+                    type="button"
+                    onClick={handleAnnounceTv}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg bg-teal-600 hover:bg-teal-700 text-white"
+                  >
+                    <Volume2 className="w-3.5 h-3.5" />
+                    <span>{t.announceOnTvBtn}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Mobile Live Queue Tracker */}
+        <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <Smartphone className="w-4 h-4 text-teal-600 dark:text-teal-400 mt-0.5 shrink-0" />
+            <div>
+              <div className="text-sm font-semibold">{t.devicesMobileTitle}</div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">{t.devicesMobileHint}</div>
+              <div className="mt-1 font-mono text-xs text-slate-600 dark:text-slate-300 break-all">
+                {mobileSampleUrl}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-2 text-sm font-medium rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0 self-end sm:self-center"
+          >
+            {t.close}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function resolveShareOrigin(netInfo) {
+  const lan = netInfo?.lanUrls?.[0];
+  if (typeof window === 'undefined') {
+    return lan || 'http://localhost:3000';
+  }
+  const origin = window.location.origin;
+  const isLocalHost = origin.includes('localhost') || origin.includes('127.0.0.1') || !origin.startsWith('http');
+  if (isLocalHost && lan) {
+    return lan;
+  }
+  if (origin.startsWith('http')) {
+    return origin;
+  }
+  return lan || 'http://localhost:3000';
+}

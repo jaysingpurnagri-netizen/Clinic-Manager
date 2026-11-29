@@ -1,0 +1,369 @@
+import { getTodayIsoDate } from './clinicLogic';
+
+let authToken = null;
+let serverProbePromise = null;
+let serverReachable = false;
+let wsInstance = null;
+let wsReconnectTimer = null;
+
+const queueListeners = new Set();
+const configListeners = new Set();
+const deviceListeners = new Set();
+const announceListeners = new Set();
+const stockListeners = new Set();
+
+function detectDeviceType() {
+  if (typeof window === 'undefined') return 'PC';
+  const params = new URLSearchParams(window.location.search);
+  if (params.get('tv') === '1') return 'TV';
+  if (params.get('token')) return 'MOBILE';
+  return 'PC';
+}
+
+function triggerDownload(filename, content, mimeType) {
+  const blob = content instanceof Blob ? content : new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+function uint8ToBase64(bytes) {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+function base64ToUint8(b64) {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+export function getAuthToken() {
+  return authToken;
+}
+
+export function setAuthToken(token) {
+  authToken = token || null;
+  if (wsInstance && wsInstance.readyState === WebSocket.OPEN) {
+    wsInstance.send(
+      JSON.stringify({
+        type: 'hello',
+        deviceType: detectDeviceType(),
+        token: authToken,
+      })
+    );
+  }
+}
+
+export function connectSyncWebSocket(customOrigin = null) {
+  if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
+  if (wsInstance && (wsInstance.readyState === WebSocket.OPEN || wsInstance.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+
+  let wsUrl = '';
+  if (customOrigin) {
+    wsUrl = customOrigin.replace(/^http/, 'ws') + '/ws';
+  } else {
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    wsUrl = `${proto}//${window.location.host}/ws`;
+  }
+
+  try {
+    wsInstance = new WebSocket(wsUrl);
+  } catch {
+    return;
+  }
+
+  wsInstance.onopen = () => {
+    if (wsReconnectTimer) {
+      clearTimeout(wsReconnectTimer);
+      wsReconnectTimer = null;
+    }
+    try {
+      wsInstance.send(
+        JSON.stringify({
+          type: 'hello',
+          deviceType: detectDeviceType(),
+          token: authToken,
+        })
+      );
+    } catch {
+      // ignore
+    }
+  };
+
+  wsInstance.onmessage = (event) => {
+    try {
+      const msg = JSON.parse(event.data);
+      if (!msg?.type) return;
+      if (msg.type === 'queue:updated') {
+        queueListeners.forEach((cb) => cb(msg.payload));
+      } else if (msg.type === 'config:updated') {
+        configListeners.forEach((cb) => cb(msg.payload));
+      } else if (msg.type === 'devices:presence') {
+        deviceListeners.forEach((cb) => cb(msg.payload));
+      } else if (msg.type === 'tv:announce') {
+        announceListeners.forEach((cb) => cb(msg.payload));
+      } else if (msg.type === 'stock:updated') {
+        stockListeners.forEach((cb) => cb(msg.payload));
+      }
+    } catch {
+      // ignore malformed frames
+    }
+  };
+
+  wsInstance.onclose = () => {
+    wsInstance = null;
+    if (!wsReconnectTimer) {
+      wsReconnectTimer = setTimeout(() => {
+        wsReconnectTimer = null;
+        connectSyncWebSocket(customOrigin);
+      }, 2500);
+    }
+  };
+
+  wsInstance.onerror = () => {
+    // onclose will schedule reconnect
+  };
+}
+
+export async function probeServerAvailable() {
+  if (typeof window === 'undefined' || window.clinicAPI?.isElectron) return false;
+  if (serverProbePromise) return serverProbePromise;
+
+  serverProbePromise = (async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2000);
+    try {
+      const res = await fetch('/api/public/bootstrap', {
+        signal: controller.signal,
+        headers: { Accept: 'application/json' },
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (res.ok && contentType.includes('application/json')) {
+        serverReachable = true;
+        connectSyncWebSocket();
+        return true;
+      }
+      serverReachable = false;
+      return false;
+    } catch {
+      serverReachable = false;
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  })();
+
+  return serverProbePromise;
+}
+
+export function isSyncServerActive() {
+  return serverReachable;
+}
+
+async function apiFetch(url, options = {}) {
+  const headers = {
+    'Content-Type': 'application/json',
+    ...(options.headers || {}),
+  };
+  if (authToken) {
+    headers.Authorization = `Bearer ${authToken}`;
+  }
+  const res = await fetch(url, { ...options, headers });
+  const data = await res.json();
+  if (!res.ok && data?.error) {
+    return data;
+  }
+  return data;
+}
+
+export const syncEvents = {
+  onQueueUpdated(cb) {
+    queueListeners.add(cb);
+    return () => queueListeners.delete(cb);
+  },
+  onConfigUpdated(cb) {
+    configListeners.add(cb);
+    return () => configListeners.delete(cb);
+  },
+  onDevicesUpdated(cb) {
+    deviceListeners.add(cb);
+    return () => deviceListeners.delete(cb);
+  },
+  onTvAnnounce(cb) {
+    announceListeners.add(cb);
+    return () => announceListeners.delete(cb);
+  },
+  onStockUpdated(cb) {
+    stockListeners.add(cb);
+    return () => stockListeners.delete(cb);
+  },
+};
+
+export const serverClinicAPI = {
+  isElectron: false,
+  isNetworkSynced: true,
+
+  async getConfig() {
+    const boot = await apiFetch('/api/public/bootstrap');
+    return boot?.config || null;
+  },
+  async saveConfig(payload) {
+    return apiFetch('/api/auth/setup', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  async verifyPin(pin) {
+    const res = await apiFetch('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ pin }),
+    });
+    if (res?.ok && res.token) {
+      setAuthToken(res.token);
+    }
+    return res;
+  },
+  signOut() {
+    setAuthToken(null);
+  },
+  async getStaff() {
+    return apiFetch('/api/staff');
+  },
+  async saveStaff(staff) {
+    return apiFetch('/api/staff', { method: 'POST', body: JSON.stringify(staff) });
+  },
+  async deleteStaff(id) {
+    return apiFetch(`/api/staff/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+  async lookupPatientByMobile(mobile) {
+    return apiFetch(`/api/patients/lookup?mobile=${encodeURIComponent(mobile)}`);
+  },
+  async registerToken(payload) {
+    return apiFetch('/api/queue/issue', { method: 'POST', body: JSON.stringify(payload) });
+  },
+  async getQueueState() {
+    if (authToken) {
+      const full = await apiFetch('/api/queue/full');
+      if (full && !full.error) return full;
+    }
+    const boot = await apiFetch('/api/public/bootstrap');
+    return boot?.queueState || null;
+  },
+  async callNextPatient(targetQueueId = null) {
+    return apiFetch('/api/queue/call-next', {
+      method: 'POST',
+      body: JSON.stringify({ targetQueueId }),
+    });
+  },
+  async skipToken(queueId) {
+    return apiFetch('/api/queue/skip', { method: 'POST', body: JSON.stringify({ queueId }) });
+  },
+  async requeueToken(queueId) {
+    return apiFetch('/api/queue/requeue', { method: 'POST', body: JSON.stringify({ queueId }) });
+  },
+  async completeToken(queueId) {
+    return apiFetch('/api/queue/complete', { method: 'POST', body: JSON.stringify({ queueId }) });
+  },
+  async selectServingToken(queueId) {
+    return apiFetch('/api/queue/select-serving', { method: 'POST', body: JSON.stringify({ queueId }) });
+  },
+  async getPatientPastVisits(patientId) {
+    return apiFetch(`/api/patients/${encodeURIComponent(patientId)}/visits`);
+  },
+  async saveConsultation(payload) {
+    return apiFetch('/api/consult/save', { method: 'POST', body: JSON.stringify(payload) });
+  },
+  async getMedicines() {
+    return apiFetch('/api/medicines');
+  },
+  async saveMedicine(med) {
+    return apiFetch('/api/medicines', { method: 'POST', body: JSON.stringify(med) });
+  },
+  async deleteMedicine(id) {
+    return apiFetch(`/api/medicines/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+  async getPendingBills() {
+    return apiFetch('/api/bills/pending');
+  },
+  async createBill(payload) {
+    return apiFetch('/api/bills', { method: 'POST', body: JSON.stringify(payload) });
+  },
+  async getTodayBillsAndSummary(date) {
+    const q = date ? `?date=${encodeURIComponent(date)}` : '';
+    return apiFetch(`/api/bills/today${q}`);
+  },
+  async getFollowups() {
+    return apiFetch('/api/followups');
+  },
+  async markFollowupReminded(rxId) {
+    return apiFetch('/api/followups/remind', { method: 'POST', body: JSON.stringify({ rxId }) });
+  },
+  async getDailySummary(date) {
+    const q = `?date=${encodeURIComponent(date || getTodayIsoDate())}`;
+    return apiFetch(`/api/summary${q}`);
+  },
+  async getOwnerAnalytics() {
+    return apiFetch('/api/analytics');
+  },
+  async importBranchReport(jsonStr) {
+    return apiFetch('/api/analytics/branch', { method: 'POST', body: JSON.stringify({ jsonStr }) });
+  },
+  async exportCsv(type) {
+    const res = await apiFetch(`/api/export/${encodeURIComponent(type)}`);
+    if (res?.ok && res.csv) {
+      triggerDownload(res.filePath || `clinic-${type}.csv`, res.csv, 'text/csv;charset=utf-8;');
+    }
+    return res;
+  },
+  async createBackup() {
+    const res = await apiFetch('/api/backup');
+    if (res?.ok && res.base64) {
+      const bytes = base64ToUint8(res.base64);
+      triggerDownload(res.filename || 'clinic-backup.db', new Blob([bytes], { type: 'application/octet-stream' }));
+      return { ok: true, filePath: res.filename };
+    }
+    return res;
+  },
+  async backupToCustomFolder() {
+    return this.createBackup();
+  },
+  async restoreBackup(fileBytes) {
+    if (!fileBytes) return { ok: false, canceled: true };
+    const base64 = uint8ToBase64(new Uint8Array(fileBytes));
+    return apiFetch('/api/restore', { method: 'POST', body: JSON.stringify({ base64 }) });
+  },
+  async openDataFolder() {
+    return { ok: true, dataDir: 'Host Clinic Sync Server (data/clinic.db)' };
+  },
+  async getNetworkInfo() {
+    return apiFetch('/api/network-info');
+  },
+  async announceTv() {
+    return apiFetch('/api/tv/announce', { method: 'POST' });
+  },
+  async printCurrentPage() {
+    window.print();
+    return { ok: true };
+  },
+  async savePrescriptionPdf() {
+    window.print();
+    return { ok: true };
+  },
+  ...syncEvents,
+};
