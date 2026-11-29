@@ -804,6 +804,14 @@ function registerIpcHandlers() {
     };
   });
 
+  ipcMain.handle('clinic:getBillsHistory', () => {
+    return queryAll(
+      `SELECT id, bill_date, consult_fee, medicine_charges, discount, total_amount, payment_mode
+       FROM bills
+       ORDER BY bill_date DESC, id DESC`
+    );
+  });
+
   ipcMain.handle('clinic:importBranchReport', (_event, jsonStr) => {
     const parsed = JSON.parse(jsonStr);
     execSql(

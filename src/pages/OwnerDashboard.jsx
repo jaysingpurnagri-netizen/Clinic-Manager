@@ -15,24 +15,35 @@ export default function OwnerDashboard({ lang, config, api, onConfigUpdated, sho
 
   const loadAnalytics = async () => {
     const data = await api.getOwnerAnalytics();
-    if (data) setAnalytics(data);
+    if (data && !data.error && Array.isArray(data.dailyFootfall7d)) {
+      setAnalytics({
+        dailyFootfall7d: data.dailyFootfall7d,
+        revenueSplit: data.revenueSplit || { consultTotal: 0, medTotal: 0, cashTotal: 0, upiTotal: 0 },
+        topMedicines: Array.isArray(data.topMedicines) ? data.topMedicines : [],
+        branchReports: Array.isArray(data.branchReports) ? data.branchReports : [],
+      });
+    }
   };
 
   useEffect(() => {
     loadAnalytics();
   }, [api]);
 
-  const maxPatients = Math.max(1, ...analytics.dailyFootfall7d.map((d) => d.patients || 0));
-  const totalRev =
-    (analytics.revenueSplit.consultTotal || 0) + (analytics.revenueSplit.medTotal || 0);
+  const dailyFootfall7d = Array.isArray(analytics?.dailyFootfall7d) ? analytics.dailyFootfall7d : [];
+  const revenueSplit = analytics?.revenueSplit || { consultTotal: 0, medTotal: 0, cashTotal: 0, upiTotal: 0 };
+  const topMedicines = Array.isArray(analytics?.topMedicines) ? analytics.topMedicines : [];
+  const branchReports = Array.isArray(analytics?.branchReports) ? analytics.branchReports : [];
+
+  const maxPatients = Math.max(1, ...dailyFootfall7d.map((d) => d.patients || 0));
+  const totalRev = (revenueSplit.consultTotal || 0) + (revenueSplit.medTotal || 0);
 
   const handleExportBranchJson = () => {
     const payload = {
       branch_name: config?.clinic_name_en || 'Clinic Branch',
       report_date: getTodayIsoDate(),
-      total_patients: analytics.dailyFootfall7d.reduce((s, d) => s + d.patients, 0),
+      total_patients: dailyFootfall7d.reduce((s, d) => s + (d.patients || 0), 0),
       total_revenue: totalRev,
-      top_medicines: analytics.topMedicines,
+      top_medicines: topMedicines,
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -96,7 +107,7 @@ export default function OwnerDashboard({ lang, config, api, onConfigUpdated, sho
           </div>
 
           <div className="grid grid-cols-7 gap-3 items-end h-48 pt-6">
-            {analytics.dailyFootfall7d.map((day) => {
+            {dailyFootfall7d.map((day) => {
               const heightPct = Math.max(8, Math.round((day.patients / maxPatients) * 100));
               return (
                 <div key={day.date} className="flex flex-col items-center h-full justify-end gap-1.5">
@@ -129,25 +140,25 @@ export default function OwnerDashboard({ lang, config, api, onConfigUpdated, sho
             <div className="flex justify-between py-2 border-b border-slate-200 dark:border-slate-800">
               <span className="text-slate-600 dark:text-slate-400">{t.consultFeeField}</span>
               <span className="font-mono font-semibold tabular-nums">
-                {formatCurrencyINR(analytics.revenueSplit.consultTotal)}
+                {formatCurrencyINR(revenueSplit.consultTotal)}
               </span>
             </div>
             <div className="flex justify-between py-2 border-b border-slate-200 dark:border-slate-800">
               <span className="text-slate-600 dark:text-slate-400">{t.medicineChargeField}</span>
               <span className="font-mono font-semibold tabular-nums">
-                {formatCurrencyINR(analytics.revenueSplit.medTotal)}
+                {formatCurrencyINR(revenueSplit.medTotal)}
               </span>
             </div>
             <div className="flex justify-between py-2 border-b border-slate-200 dark:border-slate-800">
               <span className="text-slate-600 dark:text-slate-400">{t.cashCollectedLabel}</span>
               <span className="font-mono font-semibold tabular-nums">
-                {formatCurrencyINR(analytics.revenueSplit.cashTotal)}
+                {formatCurrencyINR(revenueSplit.cashTotal)}
               </span>
             </div>
             <div className="flex justify-between py-2">
               <span className="text-slate-600 dark:text-slate-400">{t.upiCollectedLabel}</span>
               <span className="font-mono font-semibold tabular-nums">
-                {formatCurrencyINR(analytics.revenueSplit.upiTotal)}
+                {formatCurrencyINR(revenueSplit.upiTotal)}
               </span>
             </div>
           </div>
@@ -162,11 +173,11 @@ export default function OwnerDashboard({ lang, config, api, onConfigUpdated, sho
             <h2 className="font-semibold text-base">{t.topMedicinesTitle}</h2>
           </div>
 
-          {analytics.topMedicines.length === 0 ? (
+          {topMedicines.length === 0 ? (
             <p className="text-sm text-slate-500 dark:text-slate-400 py-4">{t.noData}</p>
           ) : (
             <div className="space-y-2.5">
-              {analytics.topMedicines.map((med) => (
+              {topMedicines.map((med) => (
                 <div key={med.name} className="flex items-center justify-between text-sm">
                   <span className="font-medium truncate">{med.name}</span>
                   <span className="font-mono tabular-nums text-xs px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800">
@@ -197,9 +208,9 @@ export default function OwnerDashboard({ lang, config, api, onConfigUpdated, sho
                 <input type="file" accept=".json" className="hidden" onChange={handleImportBranchJson} />
               </label>
             </div>
-            {analytics.branchReports?.length > 0 && (
+            {branchReports.length > 0 && (
               <div className="divide-y divide-slate-200 dark:divide-slate-800 text-xs pt-2">
-                {analytics.branchReports.map((br) => (
+                {branchReports.map((br) => (
                   <div key={br.id} className="py-2 flex items-center justify-between">
                     <span className="font-medium">
                       {br.branch_name} ({br.report_date})

@@ -5,6 +5,7 @@ import {
   calculateBillTotal,
   classifyStockItem,
   computeQueueStats,
+  computeRevenueReport,
   estimateDosageQuantity,
   getNextTokenNumber,
   getPatientQueuePosition,
@@ -94,6 +95,39 @@ test('validateIndianMobile accepts 10-digit Indian numbers and rejects invalid o
   assert.equal(validateIndianMobile('9876543210'), true);
   assert.equal(validateIndianMobile('12345'), false);
   assert.equal(validateIndianMobile('5876543210'), false);
+});
+
+test('computeRevenueReport aggregates monthly and weekly billing revenue accurately', () => {
+  const sampleBills = [
+    { bill_date: '2026-11-29', consult_fee: 300, medicine_charges: 150, total_amount: 450, payment_mode: 'Cash' },
+    { bill_date: '2026-11-24', consult_fee: 300, medicine_charges: 200, total_amount: 500, payment_mode: 'UPI' },
+    { bill_date: '2026-11-12', consult_fee: 300, medicine_charges: 0, total_amount: 300, payment_mode: 'Cash' },
+    { bill_date: '2026-10-05', consult_fee: 400, medicine_charges: 100, total_amount: 500, payment_mode: 'UPI' },
+  ];
+
+  const monthly = computeRevenueReport(sampleBills, 'monthly', '2026-11-29');
+  assert.equal(monthly.buckets.length, 6);
+  assert.equal(monthly.totalRevenue, 1750);
+  assert.equal(monthly.cashTotal, 750);
+  assert.equal(monthly.upiTotal, 1000);
+  assert.equal(monthly.totalBills, 4);
+  const novBucket = monthly.buckets.find((b) => b.key === '2026-11');
+  const octBucket = monthly.buckets.find((b) => b.key === '2026-10');
+  assert.equal(novBucket?.totalRevenue, 1250);
+  assert.equal(octBucket?.totalRevenue, 500);
+  assert.equal(monthly.peakBucket?.key, '2026-11');
+
+  const weekly = computeRevenueReport(sampleBills, 'weekly', '2026-11-29');
+  assert.equal(weekly.buckets.length, 8);
+  const latestWeek = weekly.buckets[weekly.buckets.length - 1];
+  assert.equal(latestWeek.startDate, '2026-11-23');
+  assert.equal(latestWeek.endDate, '2026-11-29');
+  assert.equal(latestWeek.totalRevenue, 950);
+  assert.equal(latestWeek.billCount, 2);
+
+  const empty = computeRevenueReport([], 'weekly', '2026-11-29');
+  assert.equal(empty.totalRevenue, 0);
+  assert.equal(empty.peakBucket, null);
 });
 
 test('translations.en and translations.mr have full key parity and zero Hindi defaults in English', () => {

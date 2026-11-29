@@ -32,6 +32,7 @@ export const translations = {
     navBilling: 'Billing',
     navReminders: 'Follow-Ups',
     navAnalytics: 'Analytics',
+    navReports: 'Reports',
     navSettings: 'Backup',
 
     // Roles
@@ -253,6 +254,28 @@ export const translations = {
     patientsUnit: 'patients',
     prescriptionsUnit: 'Rx',
 
+    // Revenue Reports
+    reportsTitle: 'Revenue Reports',
+    reportsSubtitle: 'Monthly and weekly revenue trends calculated from clinic billing records.',
+    periodMonthly: 'Monthly',
+    periodWeekly: 'Weekly',
+    last6MonthsLabel: 'Last 6 Months',
+    last8WeeksLabel: 'Last 8 Weeks',
+    totalPeriodRevenue: 'Total Revenue',
+    avgPerPeriod: 'Average per Period',
+    billsCountLabel: 'Total Bills',
+    peakPeriodLabel: 'Highest Period',
+    revenueTrendChartTitle: 'Revenue Bar Chart',
+    periodBreakdownTitle: 'Period Breakdown',
+    periodColumn: 'Period',
+    billsColumn: 'Bills',
+    totalRevenueColumn: 'Total Revenue',
+    totalRowLabel: 'Total',
+    exportReportCsv: 'Export CSV',
+    printReportBtn: 'Print Report',
+    selectedPeriodLabel: 'Selected Period',
+    noRevenuePeriodHint: 'No billing records in this timeframe yet.',
+
     // Data Settings & Backup
     settingsTitle: 'Backup, Restore & CSV Exports',
     settingsSubtitle: 'Manage offline SQLite database backups, staff PINs, and Excel-ready UTF-8 CSV exports.',
@@ -349,7 +372,8 @@ export const translations = {
     navPharmacy: 'औषधालय',
     navBilling: 'बिलिंग',
     navReminders: 'पाठपुरावा',
-    navAnalytics: 'अहवाल',
+    navAnalytics: 'विश्लेषण',
+    navReports: 'अहवाल',
     navSettings: 'बॅकअप',
 
     // Roles
@@ -570,6 +594,28 @@ export const translations = {
     clinicBrandingTitle: 'क्लिनिक ब्रँडिंग व लोगो',
     patientsUnit: 'रुग्ण',
     prescriptionsUnit: 'प्रिस्क्रिप्शन्स',
+
+    // Revenue Reports
+    reportsTitle: 'उत्पन्न अहवाल',
+    reportsSubtitle: 'क्लिनिकच्या बिलिंग नोंदींवरून मोजलेले मासिक आणि साप्ताहिक उत्पन्न.',
+    periodMonthly: 'मासिक',
+    periodWeekly: 'साप्ताहिक',
+    last6MonthsLabel: 'मागील ६ महिने',
+    last8WeeksLabel: 'मागील ८ आठवडे',
+    totalPeriodRevenue: 'एकूण उत्पन्न',
+    avgPerPeriod: 'सरासरी उत्पन्न',
+    billsCountLabel: 'एकूण बिले',
+    peakPeriodLabel: 'सर्वोच्च कालावधी',
+    revenueTrendChartTitle: 'उत्पन्न बार चार्ट',
+    periodBreakdownTitle: 'कालावधी निहाय तपशील',
+    periodColumn: 'कालावधी',
+    billsColumn: 'बिले',
+    totalRevenueColumn: 'एकूण रक्कम',
+    totalRowLabel: 'एकूण',
+    exportReportCsv: 'CSV निर्यात',
+    printReportBtn: 'प्रिंट अहवाल',
+    selectedPeriodLabel: 'निवडलेला कालावधी',
+    noRevenuePeriodHint: 'या कालावधीत अद्याप कोणतीही बिलिंग नोंद नाही.',
 
     // Data Settings & Backup
     settingsTitle: 'बॅकअप, रिस्टोअर आणि CSV निर्यात',

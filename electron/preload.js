@@ -29,6 +29,7 @@ contextBridge.exposeInMainWorld('clinicAPI', {
   markFollowupReminded: (rxId) => ipcRenderer.invoke('clinic:markFollowupReminded', rxId),
   getDailySummary: (date) => ipcRenderer.invoke('clinic:getDailySummary', date),
   getOwnerAnalytics: () => ipcRenderer.invoke('clinic:getOwnerAnalytics'),
+  getBillsHistory: () => ipcRenderer.invoke('clinic:getBillsHistory'),
   importBranchReport: (jsonStr) => ipcRenderer.invoke('clinic:importBranchReport', jsonStr),
   exportCsv: (type) => ipcRenderer.invoke('clinic:exportCsv', type),
   createBackup: () => ipcRenderer.invoke('clinic:createBackup'),

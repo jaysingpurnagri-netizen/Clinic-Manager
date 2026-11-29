@@ -11,6 +11,7 @@ const configListeners = new Set();
 const deviceListeners = new Set();
 const announceListeners = new Set();
 const stockListeners = new Set();
+const unauthorizedListeners = new Set();
 
 function detectDeviceType() {
   if (typeof window === 'undefined') return 'PC';
@@ -186,6 +187,10 @@ async function apiFetch(url, options = {}) {
   }
   const res = await fetch(url, { ...options, headers });
   const data = await res.json();
+  if (res.status === 401 && !url.endsWith('/api/auth/login')) {
+    authToken = null;
+    unauthorizedListeners.forEach((cb) => cb());
+  }
   if (!res.ok && data?.error) {
     return data;
   }
@@ -212,6 +217,10 @@ export const syncEvents = {
   onStockUpdated(cb) {
     stockListeners.add(cb);
     return () => stockListeners.delete(cb);
+  },
+  onUnauthorized(cb) {
+    unauthorizedListeners.add(cb);
+    return () => unauthorizedListeners.delete(cb);
   },
 };
 
@@ -243,7 +252,8 @@ export const serverClinicAPI = {
     setAuthToken(null);
   },
   async getStaff() {
-    return apiFetch('/api/staff');
+    const res = await apiFetch('/api/staff');
+    return Array.isArray(res) ? res : [];
   },
   async saveStaff(staff) {
     return apiFetch('/api/staff', { method: 'POST', body: JSON.stringify(staff) });
@@ -284,13 +294,15 @@ export const serverClinicAPI = {
     return apiFetch('/api/queue/select-serving', { method: 'POST', body: JSON.stringify({ queueId }) });
   },
   async getPatientPastVisits(patientId) {
-    return apiFetch(`/api/patients/${encodeURIComponent(patientId)}/visits`);
+    const res = await apiFetch(`/api/patients/${encodeURIComponent(patientId)}/visits`);
+    return Array.isArray(res) ? res : [];
   },
   async saveConsultation(payload) {
     return apiFetch('/api/consult/save', { method: 'POST', body: JSON.stringify(payload) });
   },
   async getMedicines() {
-    return apiFetch('/api/medicines');
+    const res = await apiFetch('/api/medicines');
+    return Array.isArray(res) ? res : [];
   },
   async saveMedicine(med) {
     return apiFetch('/api/medicines', { method: 'POST', body: JSON.stringify(med) });
@@ -299,27 +311,38 @@ export const serverClinicAPI = {
     return apiFetch(`/api/medicines/${encodeURIComponent(id)}`, { method: 'DELETE' });
   },
   async getPendingBills() {
-    return apiFetch('/api/bills/pending');
+    const res = await apiFetch('/api/bills/pending');
+    return Array.isArray(res) ? res : [];
   },
   async createBill(payload) {
     return apiFetch('/api/bills', { method: 'POST', body: JSON.stringify(payload) });
   },
   async getTodayBillsAndSummary(date) {
     const q = date ? `?date=${encodeURIComponent(date)}` : '';
-    return apiFetch(`/api/bills/today${q}`);
+    const res = await apiFetch(`/api/bills/today${q}`);
+    return res && !res.error && Array.isArray(res.bills)
+      ? res
+      : { bills: [], summary: { totalCollected: 0, cashCollected: 0, upiCollected: 0, billsCount: 0 } };
   },
   async getFollowups() {
-    return apiFetch('/api/followups');
+    const res = await apiFetch('/api/followups');
+    return Array.isArray(res) ? res : [];
   },
   async markFollowupReminded(rxId) {
     return apiFetch('/api/followups/remind', { method: 'POST', body: JSON.stringify({ rxId }) });
   },
   async getDailySummary(date) {
     const q = `?date=${encodeURIComponent(date || getTodayIsoDate())}`;
-    return apiFetch(`/api/summary${q}`);
+    const res = await apiFetch(`/api/summary${q}`);
+    return res && !res.error && typeof res.patientsSeen === 'number' ? res : null;
   },
   async getOwnerAnalytics() {
-    return apiFetch('/api/analytics');
+    const res = await apiFetch('/api/analytics');
+    return res && !res.error && Array.isArray(res.dailyFootfall7d) ? res : null;
+  },
+  async getBillsHistory() {
+    const res = await apiFetch('/api/reports/bills');
+    return Array.isArray(res) ? res : [];
   },
   async importBranchReport(jsonStr) {
     return apiFetch('/api/analytics/branch', { method: 'POST', body: JSON.stringify({ jsonStr }) });

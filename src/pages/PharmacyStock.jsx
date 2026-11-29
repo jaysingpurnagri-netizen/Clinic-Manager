@@ -25,7 +25,7 @@ export default function PharmacyStock({ lang, api, showToast }) {
 
   const loadMedicines = async () => {
     const list = await api.getMedicines();
-    setMedicines(list || []);
+    setMedicines(Array.isArray(list) ? list : []);
   };
 
   useEffect(() => {
@@ -78,15 +78,19 @@ export default function PharmacyStock({ lang, api, showToast }) {
       return;
     }
     const updated = await api.saveMedicine(form);
-    setMedicines(updated || []);
-    setForm(emptyForm);
-    showToast(t.medSavedToast, 'success');
+    if (Array.isArray(updated)) {
+      setMedicines(updated);
+      setForm(emptyForm);
+      showToast(t.medSavedToast, 'success');
+    }
   };
 
   const handleDelete = async (id) => {
     const updated = await api.deleteMedicine(id);
-    setMedicines(updated || []);
-    showToast(t.medDeletedToast, 'info');
+    if (Array.isArray(updated)) {
+      setMedicines(updated);
+      showToast(t.medDeletedToast, 'info');
+    }
   };
 
   const statusBadge = (status) => {

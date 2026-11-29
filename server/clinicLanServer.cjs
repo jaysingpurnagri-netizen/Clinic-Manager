@@ -104,7 +104,20 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
 
   app.use(express.json({ limit: '15mb' }));
 
-  const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
+  const wss = new WebSocketServer({ noServer: true });
+  httpServer.on('upgrade', (request, socket, head) => {
+    let pathname = '';
+    try {
+      pathname = new URL(request.url || '/', 'http://localhost').pathname;
+    } catch {
+      pathname = '';
+    }
+    if (pathname === '/ws') {
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit('connection', ws, request);
+      });
+    }
+  });
   const clientMeta = new Map();
 
   function getDeviceSummary() {
@@ -840,6 +853,15 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
       topMedicines,
       branchReports,
     });
+  });
+
+  app.get('/api/reports/bills', requireStaff(['OWNER']), (_req, res) => {
+    const bills = queryAll(
+      `SELECT id, bill_date, consult_fee, medicine_charges, discount, total_amount, payment_mode
+       FROM bills
+       ORDER BY bill_date DESC, id DESC`
+    );
+    res.json(bills);
   });
 
   app.post('/api/analytics/branch', requireStaff(['OWNER']), (req, res) => {

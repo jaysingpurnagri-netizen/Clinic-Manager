@@ -55,7 +55,7 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
   }, [selectableQueue, selectedTokenId]);
 
   useEffect(() => {
-    api.getMedicines().then((list) => setMedicinesInventory(list || []));
+    api.getMedicines().then((list) => setMedicinesInventory(Array.isArray(list) ? list : []));
   }, [api]);
 
   useEffect(() => {
@@ -63,7 +63,9 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
       setPastVisits([]);
       return;
     }
-    api.getPatientPastVisits(activePatient.patient_id).then((rows) => setPastVisits(rows || []));
+    api
+      .getPatientPastVisits(activePatient.patient_id)
+      .then((rows) => setPastVisits(Array.isArray(rows) ? rows : []));
   }, [activePatient?.patient_id, api]);
 
   const filteredSuggestions = useMemo(() => {

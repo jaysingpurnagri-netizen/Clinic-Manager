@@ -12,6 +12,7 @@ import {
   Receipt,
   CalendarClock,
   BarChart3,
+  TrendingUp,
   Database,
 } from 'lucide-react';
 import { translations } from './i18n/translations';
@@ -27,6 +28,7 @@ import PharmacyStock from './pages/PharmacyStock';
 import BillingCounter from './pages/BillingCounter';
 import RemindersAndSummary from './pages/RemindersAndSummary';
 import OwnerDashboard from './pages/OwnerDashboard';
+import Reports from './pages/Reports';
 import DataSettings from './pages/DataSettings';
 import PatientLive from './pages/PatientLive';
 
@@ -93,7 +95,12 @@ export default function App() {
           setShowSetup(true);
         }
         if (autostartParam) {
-          setCurrentUser({ id: 1, name: 'Clinic Owner', role: 'OWNER', pin: '1234' });
+          const authRes = await api.verifyPin('1234');
+          if (mounted && authRes?.ok && authRes.user) {
+            setCurrentUser(authRes.user);
+            const fullQ = await api.getQueueState();
+            if (mounted && fullQ) setQueueState(fullQ);
+          }
         }
       } finally {
         if (mounted) setLoading(false);
@@ -109,11 +116,17 @@ export default function App() {
     const unsubDevices = api.onDevicesUpdated?.((summary) => {
       if (mounted && summary) setDeviceSummary(summary);
     });
+    const unsubUnauthorized = api.onUnauthorized?.(() => {
+      if (mounted) {
+        setCurrentUser(null);
+      }
+    });
     return () => {
       mounted = false;
       unsubQueue?.();
       unsubConfig?.();
       unsubDevices?.();
+      unsubUnauthorized?.();
     };
   }, [api, autostartParam, isTvMode, liveTokenParam, setupParam]);
 
@@ -226,6 +239,7 @@ export default function App() {
     { id: 'billing', label: t.navBilling, icon: Receipt, roles: ['OWNER', 'RECEPTION', 'PHARMACY'] },
     { id: 'reminders', label: t.navReminders, icon: CalendarClock, roles: ['OWNER', 'RECEPTION', 'DOCTOR'] },
     { id: 'analytics', label: t.navAnalytics, icon: BarChart3, roles: ['OWNER'] },
+    { id: 'reports', label: t.navReports, icon: TrendingUp, roles: ['OWNER'] },
     { id: 'settings', label: t.navSettings, icon: Database, roles: ['OWNER'] },
   ].filter((item) => item.roles.includes(currentUser.role));
 
@@ -241,7 +255,7 @@ export default function App() {
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
       {/* Compact Single-Row Top Navigation Bar (with responsive mobile tab strip < lg) */}
       <header className="sticky top-0 z-30 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 no-print">
-        <div className="max-w-[1440px] mx-auto px-3 sm:px-4 h-14 flex items-center justify-between gap-3">
+        <div className="max-w-[1440px] mx-auto px-3 sm:px-4 h-14 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 shrink-0 min-w-0">
             {config?.logo_data_url ? (
               <img
@@ -254,7 +268,7 @@ export default function App() {
                 <Stethoscope className="w-4 h-4" />
               </div>
             )}
-            <span className="font-bold text-sm sm:text-base tracking-tight whitespace-nowrap truncate max-w-[160px] sm:max-w-[210px]">
+            <span className="font-bold text-sm sm:text-base tracking-tight whitespace-nowrap truncate max-w-[140px] xl:max-w-[180px]">
               {clinicTitle || t.appName}
             </span>
           </div>
@@ -268,7 +282,7 @@ export default function App() {
                   key={item.id}
                   type="button"
                   onClick={() => setActiveTab(item.id)}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                  className={`inline-flex items-center gap-1.5 px-2 py-1.5 text-[13px] font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
                     isActive
                       ? 'bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-300'
                       : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -400,6 +414,9 @@ export default function App() {
             onConfigUpdated={setConfig}
             showToast={showToast}
           />
+        )}
+        {activeTab === 'reports' && (
+          <Reports lang={lang} config={config} api={api} />
         )}
         {activeTab === 'settings' && (
           <DataSettings

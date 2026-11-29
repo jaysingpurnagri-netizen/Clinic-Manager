@@ -23,12 +23,15 @@ export default function BillingCounter({ lang, config, api, onQueueChange, showT
       api.getPendingBills(),
       api.getTodayBillsAndSummary(),
     ]);
-    setPendingBills(pending || []);
+    const safePending = Array.isArray(pending) ? pending : [];
+    setPendingBills(safePending);
     setSettledData(
-      settled || { bills: [], summary: { totalCollected: 0, cashCollected: 0, upiCollected: 0, billsCount: 0 } }
+      settled && !settled.error && Array.isArray(settled.bills)
+        ? settled
+        : { bills: [], summary: { totalCollected: 0, cashCollected: 0, upiCollected: 0, billsCount: 0 } }
     );
-    if (pending && pending.length > 0 && !selectedPending) {
-      selectItem(pending[0]);
+    if (safePending.length > 0 && !selectedPending) {
+      selectItem(safePending[0]);
     }
   };
 

@@ -18,8 +18,8 @@ export default function RemindersAndSummary({ lang, config, api, showToast }) {
 
   const loadAll = async () => {
     const [fList, daily] = await Promise.all([api.getFollowups(), api.getDailySummary()]);
-    setFollowups(fList || []);
-    if (daily) setSummary(daily);
+    setFollowups(Array.isArray(fList) ? fList : []);
+    if (daily && !daily.error && typeof daily.patientsSeen === 'number') setSummary(daily);
   };
 
   useEffect(() => {

@@ -279,3 +279,196 @@ export function formatPrescriptionWhatsAppText(params: {
     .filter(Boolean)
     .join('\n');
 }
+
+export interface BillingRecord {
+  id?: number;
+  bill_date: string;
+  consult_fee: number;
+  medicine_charges: number;
+  discount?: number;
+  total_amount: number;
+  payment_mode: string;
+}
+
+export interface RevenueBucket {
+  key: string;
+  label: string;
+  shortLabel: string;
+  startDate: string;
+  endDate: string;
+  totalRevenue: number;
+  consultTotal: number;
+  medicineTotal: number;
+  discountTotal: number;
+  cashTotal: number;
+  upiTotal: number;
+  billCount: number;
+}
+
+export interface RevenueReportResult {
+  mode: 'weekly' | 'monthly';
+  buckets: RevenueBucket[];
+  totalRevenue: number;
+  consultTotal: number;
+  medicineTotal: number;
+  cashTotal: number;
+  upiTotal: number;
+  totalBills: number;
+  averageRevenue: number;
+  peakBucket: RevenueBucket | null;
+}
+
+const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function parseIsoParts(iso: string): { y: number; m: number; d: number } | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso || '').trim());
+  if (!match) return null;
+  return {
+    y: Number(match[1]),
+    m: Number(match[2]),
+    d: Number(match[3]),
+  };
+}
+
+function toIsoDate(year: number, monthIndex0: number, day: number): string {
+  const dt = new Date(year, monthIndex0, day);
+  return getTodayIsoDate(dt);
+}
+
+export function computeRevenueReport(
+  bills: BillingRecord[],
+  mode: 'weekly' | 'monthly' = 'monthly',
+  referenceDate = getTodayIsoDate()
+): RevenueReportResult {
+  const safeBills = Array.isArray(bills) ? bills : [];
+  const refParts = parseIsoParts(referenceDate) || parseIsoParts(getTodayIsoDate())!;
+  const refDateObj = new Date(refParts.y, refParts.m - 1, refParts.d);
+
+  const buckets: RevenueBucket[] = [];
+
+  if (mode === 'monthly') {
+    for (let offset = 5; offset >= 0; offset -= 1) {
+      const monthDate = new Date(refDateObj.getFullYear(), refDateObj.getMonth() - offset, 1);
+      const y = monthDate.getFullYear();
+      const m0 = monthDate.getMonth();
+      const key = `${y}-${String(m0 + 1).padStart(2, '0')}`;
+      const startDate = toIsoDate(y, m0, 1);
+      const lastDay = new Date(y, m0 + 1, 0).getDate();
+      const endDate = toIsoDate(y, m0, lastDay);
+      buckets.push({
+        key,
+        label: `${SHORT_MONTHS[m0]} ${y}`,
+        shortLabel: SHORT_MONTHS[m0],
+        startDate,
+        endDate,
+        totalRevenue: 0,
+        consultTotal: 0,
+        medicineTotal: 0,
+        discountTotal: 0,
+        cashTotal: 0,
+        upiTotal: 0,
+        billCount: 0,
+      });
+    }
+  } else {
+    // Monday-anchored 8 weeks ending with the week containing referenceDate
+    const dayOfWeek = refDateObj.getDay(); // 0 = Sun, 1 = Mon ...
+    const diffToMonday = dayOfWeek === 0 ? -6 : 1 - dayOfWeek;
+    const currentMonday = new Date(
+      refDateObj.getFullYear(),
+      refDateObj.getMonth(),
+      refDateObj.getDate() + diffToMonday
+    );
+
+    for (let offset = 7; offset >= 0; offset -= 1) {
+      const startObj = new Date(
+        currentMonday.getFullYear(),
+        currentMonday.getMonth(),
+        currentMonday.getDate() - offset * 7
+      );
+      const endObj = new Date(
+        startObj.getFullYear(),
+        startObj.getMonth(),
+        startObj.getDate() + 6
+      );
+      const startDate = getTodayIsoDate(startObj);
+      const endDate = getTodayIsoDate(endObj);
+      const startLabel = `${startObj.getDate()} ${SHORT_MONTHS[startObj.getMonth()]}`;
+      const endLabel = `${endObj.getDate()} ${SHORT_MONTHS[endObj.getMonth()]}`;
+      buckets.push({
+        key: startDate,
+        label: `${startLabel} – ${endLabel}`,
+        shortLabel: startLabel,
+        startDate,
+        endDate,
+        totalRevenue: 0,
+        consultTotal: 0,
+        medicineTotal: 0,
+        discountTotal: 0,
+        cashTotal: 0,
+        upiTotal: 0,
+        billCount: 0,
+      });
+    }
+  }
+
+  for (const bill of safeBills) {
+    const billDate = String(bill?.bill_date || '').slice(0, 10);
+    if (!billDate) continue;
+    const target = buckets.find((b) => billDate >= b.startDate && billDate <= b.endDate);
+    if (!target) continue;
+
+    const total = Number(bill.total_amount) || 0;
+    const consult = Number(bill.consult_fee) || 0;
+    const meds = Number(bill.medicine_charges) || 0;
+    const disc = Number(bill.discount) || 0;
+
+    target.totalRevenue = Math.round((target.totalRevenue + total) * 100) / 100;
+    target.consultTotal = Math.round((target.consultTotal + consult) * 100) / 100;
+    target.medicineTotal = Math.round((target.medicineTotal + meds) * 100) / 100;
+    target.discountTotal = Math.round((target.discountTotal + disc) * 100) / 100;
+    if (bill.payment_mode === 'Cash') {
+      target.cashTotal = Math.round((target.cashTotal + total) * 100) / 100;
+    } else {
+      target.upiTotal = Math.round((target.upiTotal + total) * 100) / 100;
+    }
+    target.billCount += 1;
+  }
+
+  let totalRevenue = 0;
+  let consultTotal = 0;
+  let medicineTotal = 0;
+  let cashTotal = 0;
+  let upiTotal = 0;
+  let totalBills = 0;
+  let peakBucket: RevenueBucket | null = null;
+
+  for (const b of buckets) {
+    totalRevenue = Math.round((totalRevenue + b.totalRevenue) * 100) / 100;
+    consultTotal = Math.round((consultTotal + b.consultTotal) * 100) / 100;
+    medicineTotal = Math.round((medicineTotal + b.medicineTotal) * 100) / 100;
+    cashTotal = Math.round((cashTotal + b.cashTotal) * 100) / 100;
+    upiTotal = Math.round((upiTotal + b.upiTotal) * 100) / 100;
+    totalBills += b.billCount;
+    if (!peakBucket || b.totalRevenue > peakBucket.totalRevenue) {
+      peakBucket = b;
+    }
+  }
+
+  const averageRevenue =
+    buckets.length > 0 ? Math.round((totalRevenue / buckets.length) * 100) / 100 : 0;
+
+  return {
+    mode,
+    buckets,
+    totalRevenue,
+    consultTotal,
+    medicineTotal,
+    cashTotal,
+    upiTotal,
+    totalBills,
+    averageRevenue,
+    peakBucket: peakBucket && peakBucket.totalRevenue > 0 ? peakBucket : null,
+  };
+}
+

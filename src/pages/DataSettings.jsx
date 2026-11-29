@@ -22,7 +22,7 @@ export default function DataSettings({ lang, config, api, onOpenSetup, showToast
 
   const loadStaff = async () => {
     const list = await api.getStaff();
-    setStaffList(list || []);
+    setStaffList(Array.isArray(list) ? list : []);
   };
 
   useEffect(() => {
@@ -81,10 +81,12 @@ export default function DataSettings({ lang, config, api, onOpenSetup, showToast
       role: staffRole,
       pin: staffPin.trim(),
     });
-    setStaffList(updated || []);
-    setStaffName('');
-    setStaffPin('');
-    showToast(t.staffSavedToast, 'success');
+    if (Array.isArray(updated)) {
+      setStaffList(updated);
+      setStaffName('');
+      setStaffPin('');
+      showToast(t.staffSavedToast, 'success');
+    }
   };
 
   const handleDeleteStaff = async (id) => {
@@ -93,7 +95,9 @@ export default function DataSettings({ lang, config, api, onOpenSetup, showToast
       showToast(t.cannotDeleteLastOwner, 'error');
       return;
     }
-    setStaffList(res?.staff || []);
+    if (Array.isArray(res?.staff)) {
+      setStaffList(res.staff);
+    }
   };
 
   const roleLabel = (role) => {

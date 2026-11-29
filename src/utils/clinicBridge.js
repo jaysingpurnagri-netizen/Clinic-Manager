@@ -839,6 +839,14 @@ const browserClinicAPI = {
       branchReports,
     };
   },
+  async getBillsHistory() {
+    await ensureBrowserDb();
+    return queryAll(
+      `SELECT id, bill_date, consult_fee, medicine_charges, discount, total_amount, payment_mode
+       FROM bills
+       ORDER BY bill_date DESC, id DESC`
+    );
+  },
   async importBranchReport(jsonStr) {
     await ensureBrowserDb();
     const parsed = JSON.parse(jsonStr);
@@ -964,6 +972,7 @@ export function getClinicAPI() {
       onDevicesUpdated: syncEvents.onDevicesUpdated,
       onTvAnnounce: syncEvents.onTvAnnounce,
       onStockUpdated: syncEvents.onStockUpdated,
+      onUnauthorized: syncEvents.onUnauthorized,
     };
     return cachedUnifiedApi;
   }
@@ -996,6 +1005,7 @@ export function getClinicAPI() {
     'markFollowupReminded',
     'getDailySummary',
     'getOwnerAnalytics',
+    'getBillsHistory',
     'importBranchReport',
     'exportCsv',
     'createBackup',
@@ -1032,6 +1042,7 @@ export function getClinicAPI() {
     onDevicesUpdated: syncEvents.onDevicesUpdated,
     onTvAnnounce: syncEvents.onTvAnnounce,
     onStockUpdated: syncEvents.onStockUpdated,
+    onUnauthorized: syncEvents.onUnauthorized,
   };
 
   for (const method of asyncMethods) {
