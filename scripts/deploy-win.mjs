@@ -149,7 +149,17 @@ function sha256File(filePath) {
   return hash.digest('hex').toUpperCase();
 }
 
+function assertNodeVersion() {
+  const major = Number(process.versions.node.split('.')[0] || 0);
+  if (major < 18) {
+    throw new Error(
+      `Node.js v18+ is required (detected v${process.versions.node}). Install from https://nodejs.org/`
+    );
+  }
+}
+
 function main() {
+  assertNodeVersion();
   ensureBuildIcons();
 
   if (process.argv.includes('--ensure-icons-only')) {
@@ -162,7 +172,7 @@ function main() {
 
   console.log('2/4 Running typecheck & unit tests...');
   run('npm run lint');
-  run('npx tsx --test src/utils/clinicLogic.test.ts');
+  run('npm test');
 
   console.log('3/4 Building production frontend...');
   run('npm run build');
@@ -182,9 +192,15 @@ function main() {
     run('npx electron-builder --win zip --x64 --publish never');
   }
 
-  const artifacts = fs
-    .readdirSync(outDir)
-    .filter((f) => f.endsWith('.exe') || f.endsWith('.zip'));
+  const artifacts = fs.existsSync(outDir)
+    ? fs
+        .readdirSync(outDir)
+        .filter((f) => f.endsWith('.exe') || f.endsWith('.zip'))
+    : [];
+
+  if (!artifacts.length) {
+    throw new Error(`No Windows artifacts (.exe or .zip) produced in ${outDir}`);
+  }
 
   console.log('\nDeployment artifacts:');
   for (const file of artifacts) {

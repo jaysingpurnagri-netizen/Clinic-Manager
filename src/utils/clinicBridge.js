@@ -1,5 +1,13 @@
 import initSqlJs from 'sql.js';
-import { buildCsvWithBom, getTodayIsoDate } from './clinicLogic';
+import {
+  buildCsvWithBom,
+  filterGlobalSearchResults,
+  getTodayIsoDate,
+  isValidLogoDataUrl,
+  sanitizeLogoDataUrl,
+  validateIndianMobile,
+  validateStaffPin,
+} from './clinicLogic';
 import {
   connectSyncWebSocket,
   probeServerAvailable,
@@ -9,14 +17,134 @@ import {
 
 const DB_STORAGE_KEY = 'clinic_manager_sqlite_v1';
 const CHANNEL_NAME = 'clinic-manager-sync';
+const MAX_RESTORE_BYTES = 10 * 1024 * 1024;
+const REQUIRED_SQLITE_TABLES = [
+  'clinic_config',
+  'staff',
+  'patients',
+  'queue_tokens',
+  'prescriptions',
+  'medicines',
+  'bills',
+];
 
 let browserDbPromise = null;
 let dbInstance = null;
 let SQLRef = null;
 let channel = null;
+const browserLoginFailures = { count: 0, lockedUntil: 0 };
 
 const queueListeners = new Set();
 const configListeners = new Set();
+
+function sha256Hex(message) {
+  const bytes = new TextEncoder().encode(String(message));
+  const K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ]);
+  const H = new Uint32Array([
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  ]);
+  const bitLen = bytes.length * 8;
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+  const w = new Uint32Array(64);
+  const rotr = (x, n) => (x >>> n) | (x << (32 - n));
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i += 1) w[i] = view.getUint32(offset + i * 4, false);
+    for (let i = 16; i < 64; i += 1) {
+      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let [a, b, c, d, e, f, g, h] = H;
+    for (let i = 0; i < 64; i += 1) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + K[i] + w[i]) >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + temp1) >>> 0;
+      d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+    }
+    H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + b) >>> 0; H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0;
+    H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0; H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0;
+  }
+  return Array.from(H).map((x) => x.toString(16).padStart(8, '0')).join('');
+}
+
+function randomSaltHex(byteLen = 16) {
+  const arr = new Uint8Array(byteLen);
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(arr);
+  } else {
+    for (let i = 0; i < arr.length; i += 1) arr[i] = Math.floor(Math.random() * 256);
+  }
+  return Array.from(arr).map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function timingSafeHexEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function hashBrowserPin(pin) {
+  const clean = String(pin || '').trim();
+  const salt = randomSaltHex(16);
+  const digest = sha256Hex(`${salt}:${clean}`);
+  return `sha256$${salt}$${digest}`;
+}
+
+function verifyBrowserPin(pin, stored) {
+  const clean = String(pin || '').trim();
+  const raw = String(stored || '');
+  if (!clean || !raw) return false;
+  if (raw.startsWith('sha256$')) {
+    const [, salt, hex] = raw.split('$');
+    if (!salt || !hex) return false;
+    return timingSafeHexEqual(sha256Hex(`${salt}:${clean}`), hex);
+  }
+  return timingSafeHexEqual(sha256Hex(clean), sha256Hex(raw));
+}
+
+function migrateBrowserStaffPins() {
+  const rows = queryAll('SELECT id, pin FROM staff');
+  for (const r of rows) {
+    const raw = String(r.pin || '');
+    if (raw && !raw.startsWith('sha256$') && !raw.startsWith('scrypt$')) {
+      execSql('UPDATE staff SET pin = ? WHERE id = ?', [hashBrowserPin(raw), r.id]);
+    }
+  }
+}
+
+function hasRequiredBrowserTables(candidate) {
+  try {
+    const res = candidate.exec("SELECT name FROM sqlite_master WHERE type='table'");
+    if (!res.length || !Array.isArray(res[0].values)) return false;
+    const names = new Set(res[0].values.map((row) => String(row[0] || '')));
+    return REQUIRED_SQLITE_TABLES.every((tbl) => names.has(tbl));
+  } catch {
+    return false;
+  }
+}
 
 function getChannel() {
   if (!channel && typeof BroadcastChannel !== 'undefined') {
@@ -193,6 +321,8 @@ function seedBrowserDatabase() {
     );
   `);
 
+  ensureBrowserRxTemplatesTable();
+
   const cfg = queryOne('SELECT * FROM clinic_config WHERE id = 1');
   if (!cfg) {
     dbInstance.run(
@@ -203,10 +333,12 @@ function seedBrowserDatabase() {
 
   const staffCount = queryOne('SELECT COUNT(*) AS cnt FROM staff');
   if (!staffCount || staffCount.cnt === 0) {
-    dbInstance.run(`INSERT INTO staff (name, role, pin) VALUES ('Clinic Owner', 'OWNER', '1234')`);
-    dbInstance.run(`INSERT INTO staff (name, role, pin) VALUES ('Dr. Rohan Kulkarni', 'DOCTOR', '2222')`);
-    dbInstance.run(`INSERT INTO staff (name, role, pin) VALUES ('Front Desk', 'RECEPTION', '3333')`);
-    dbInstance.run(`INSERT INTO staff (name, role, pin) VALUES ('Dispensary', 'PHARMACY', '4444')`);
+    dbInstance.run(`INSERT INTO staff (name, role, pin) VALUES (?, 'OWNER', ?)`, ['Clinic Owner', hashBrowserPin('1234')]);
+    dbInstance.run(`INSERT INTO staff (name, role, pin) VALUES (?, 'DOCTOR', ?)`, ['Dr. Rohan Kulkarni', hashBrowserPin('2222')]);
+    dbInstance.run(`INSERT INTO staff (name, role, pin) VALUES (?, 'RECEPTION', ?)`, ['Front Desk', hashBrowserPin('3333')]);
+    dbInstance.run(`INSERT INTO staff (name, role, pin) VALUES (?, 'PHARMACY', ?)`, ['Dispensary', hashBrowserPin('4444')]);
+  } else {
+    migrateBrowserStaffPins();
   }
 
   const medCount = queryOne('SELECT COUNT(*) AS cnt FROM medicines');
@@ -299,6 +431,119 @@ function seedBrowserDatabase() {
   }
 
   persistBrowserDb();
+}
+
+function ensureBrowserRxTemplatesTable() {
+  const existing = queryOne("SELECT name FROM sqlite_master WHERE type='table' AND name='rx_templates'");
+  execSql(`
+    CREATE TABLE IF NOT EXISTS rx_templates (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      diagnosis TEXT DEFAULT '',
+      medicines_json TEXT DEFAULT '[]',
+      advice TEXT DEFAULT '',
+      followup_days INTEGER DEFAULT 0,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  if (!existing) {
+    const defaults = [
+      {
+        name: 'Viral Fever & Body Ache',
+        diagnosis: 'Acute Viral Pyrexia',
+        medicines: [
+          { medicine_name: 'Paracetamol 650mg', dosage: '1-0-1', timing: 'after_food', duration_days: 3, qty: 6 },
+          { medicine_name: 'Pantoprazole 40mg', dosage: '1-0-0', timing: 'before_food', duration_days: 3, qty: 3 },
+        ],
+        advice: 'Plenty of oral fluids and complete rest.',
+        followup_days: 3,
+      },
+      {
+        name: 'Upper Respiratory Infection',
+        diagnosis: 'Acute Upper Respiratory Infection',
+        medicines: [
+          { medicine_name: 'Azithromycin 500mg', dosage: '1-0-0', timing: 'after_food', duration_days: 3, qty: 3 },
+          { medicine_name: 'Cetirizine 10mg', dosage: '0-0-1', timing: 'at_night', duration_days: 5, qty: 5 },
+          { medicine_name: 'Paracetamol 650mg', dosage: '1-0-1', timing: 'after_food', duration_days: 3, qty: 6 },
+        ],
+        advice: 'Warm salt water gargles twice daily; avoid cold beverages.',
+        followup_days: 4,
+      },
+      {
+        name: 'Acute Gastritis / Acidity',
+        diagnosis: 'Acid Peptic Disease / Gastritis',
+        medicines: [
+          { medicine_name: 'Pantoprazole 40mg', dosage: '1-0-0', timing: 'before_food', duration_days: 7, qty: 7 },
+        ],
+        advice: 'Avoid spicy/oily food and eat small frequent meals.',
+        followup_days: 7,
+      },
+    ];
+    for (const tpl of defaults) {
+      execSql(
+        `INSERT INTO rx_templates (name, diagnosis, medicines_json, advice, followup_days) VALUES (?, ?, ?, ?, ?)`,
+        [tpl.name, tpl.diagnosis, JSON.stringify(tpl.medicines), tpl.advice, tpl.followup_days]
+      );
+    }
+  }
+}
+
+function getBrowserEnrichedVisits(patientId) {
+  const queueVisits = queryAll(
+    `SELECT
+       q.id AS queue_id,
+       q.patient_id,
+       q.token_number,
+       q.visit_date,
+       q.complaint AS symptoms,
+       q.status AS visit_status,
+       rx.id AS prescription_id,
+       rx.bp,
+       rx.pulse,
+       rx.temp,
+       rx.weight,
+       rx.spo2,
+       rx.diagnosis,
+       rx.medicines_json,
+       rx.advice,
+       rx.followup_days,
+       rx.medicine_charges
+     FROM queue_tokens q
+     LEFT JOIN prescriptions rx ON rx.queue_id = q.id
+     WHERE q.patient_id = ?
+     ORDER BY q.visit_date DESC, q.id DESC`,
+    [patientId]
+  );
+  const orphanRx = queryAll(
+    `SELECT
+       NULL AS queue_id,
+       patient_id,
+       NULL AS token_number,
+       visit_date,
+       '' AS symptoms,
+       'COMPLETED' AS visit_status,
+       id AS prescription_id,
+       bp,
+       pulse,
+       temp,
+       weight,
+       spo2,
+       diagnosis,
+       medicines_json,
+       advice,
+       followup_days,
+       medicine_charges
+     FROM prescriptions
+     WHERE patient_id = ? AND queue_id IS NULL
+     ORDER BY visit_date DESC, id DESC`,
+    [patientId]
+  );
+  return [...queueVisits, ...orphanRx]
+    .map((row) => ({
+      ...row,
+      id: row.prescription_id ? `rx-${row.prescription_id}` : `q-${row.queue_id}`,
+    }))
+    .sort((a, b) => String(b.visit_date || '').localeCompare(String(a.visit_date || '')));
 }
 
 async function ensureBrowserDb() {
@@ -394,73 +639,115 @@ const browserClinicAPI = {
   },
   async saveConfig(payload) {
     await ensureBrowserDb();
+    if (payload?.logo_data_url && !isValidLogoDataUrl(payload.logo_data_url)) {
+      return { ok: false, error: 'INVALID_LOGO' };
+    }
     execSql(
       `UPDATE clinic_config SET
         clinic_name_en = ?, clinic_name_mr = ?, doctor_name_en = ?, doctor_name_mr = ?,
         phone = ?, address = ?, consult_fee = ?, avg_consult_mins = ?, logo_data_url = ?, is_setup_complete = ?
       WHERE id = 1`,
       [
-        payload.clinic_name_en || '',
-        payload.clinic_name_mr || '',
-        payload.doctor_name_en || '',
-        payload.doctor_name_mr || '',
-        payload.phone || '',
-        payload.address || '',
-        Number(payload.consult_fee) || 300,
-        Number(payload.avg_consult_mins) || 10,
-        payload.logo_data_url || '',
-        payload.is_setup_complete ? 1 : 0,
+        String(payload?.clinic_name_en || '').trim().slice(0, 140),
+        String(payload?.clinic_name_mr || '').trim().slice(0, 140),
+        String(payload?.doctor_name_en || '').trim().slice(0, 140),
+        String(payload?.doctor_name_mr || '').trim().slice(0, 140),
+        String(payload?.phone || '').trim().slice(0, 24),
+        String(payload?.address || '').trim().slice(0, 240),
+        Math.max(0, Number(payload?.consult_fee) || 300),
+        Math.max(1, Math.min(120, Number(payload?.avg_consult_mins) || 10)),
+        sanitizeLogoDataUrl(payload?.logo_data_url || ''),
+        payload?.is_setup_complete ? 1 : 0,
       ]
     );
     return notifyConfigChange();
   },
   async verifyPin(pin) {
     await ensureBrowserDb();
-    const user = queryOne('SELECT id, name, role, pin FROM staff WHERE pin = ?', [String(pin || '').trim()]);
-    if (!user) return { ok: false };
-    return { ok: true, user };
+    const now = Date.now();
+    if (browserLoginFailures.lockedUntil > now) {
+      return { ok: false, error: 'RATE_LIMITED' };
+    }
+    const cleanPin = String(pin || '').trim();
+    if (!validateStaffPin(cleanPin)) {
+      browserLoginFailures.count += 1;
+      if (browserLoginFailures.count >= 5) {
+        browserLoginFailures.lockedUntil = now + 5 * 60 * 1000;
+        browserLoginFailures.count = 0;
+        return { ok: false, error: 'RATE_LIMITED' };
+      }
+      return { ok: false, error: 'INVALID_PIN' };
+    }
+    const staffRows = queryAll('SELECT id, name, role, pin FROM staff');
+    const matched = staffRows.find((row) => verifyBrowserPin(cleanPin, row.pin));
+    if (!matched) {
+      browserLoginFailures.count += 1;
+      if (browserLoginFailures.count >= 5) {
+        browserLoginFailures.lockedUntil = now + 5 * 60 * 1000;
+        browserLoginFailures.count = 0;
+        return { ok: false, error: 'RATE_LIMITED' };
+      }
+      return { ok: false, error: 'INVALID_PIN' };
+    }
+    browserLoginFailures.count = 0;
+    browserLoginFailures.lockedUntil = 0;
+    if (!String(matched.pin || '').startsWith('sha256$')) {
+      execSql('UPDATE staff SET pin = ? WHERE id = ?', [hashBrowserPin(cleanPin), matched.id]);
+    }
+    return { ok: true, user: { id: matched.id, name: matched.name, role: matched.role } };
   },
   async getStaff() {
     await ensureBrowserDb();
-    return queryAll('SELECT id, name, role, pin, created_at FROM staff ORDER BY id ASC');
+    return queryAll('SELECT id, name, role, created_at FROM staff ORDER BY id ASC');
   },
   async saveStaff(staff) {
     await ensureBrowserDb();
-    if (staff.id) {
-      execSql('UPDATE staff SET name = ?, role = ?, pin = ? WHERE id = ?', [
-        staff.name,
-        staff.role,
-        String(staff.pin),
-        staff.id,
-      ]);
-    } else {
-      execSql('INSERT INTO staff (name, role, pin) VALUES (?, ?, ?)', [
-        staff.name,
-        staff.role,
-        String(staff.pin),
-      ]);
+    const s = staff || {};
+    const name = String(s.name || '').trim().slice(0, 120);
+    const role = ['OWNER', 'DOCTOR', 'RECEPTION', 'PHARMACY'].includes(s.role) ? s.role : 'RECEPTION';
+    const pin = String(s.pin || '').trim();
+    const staffId = s.id ? Number(s.id) : null;
+    if (!name || (!staffId && !validateStaffPin(pin)) || (staffId && pin && !validateStaffPin(pin))) {
+      return { ok: false, error: 'INVALID_STAFF_INPUT' };
     }
-    return queryAll('SELECT id, name, role, pin, created_at FROM staff ORDER BY id ASC');
+    if (pin) {
+      const existingRows = queryAll('SELECT id, pin FROM staff');
+      const conflict = existingRows.find((row) => row.id !== staffId && verifyBrowserPin(pin, row.pin));
+      if (conflict) {
+        return { ok: false, error: 'DUPLICATE_PIN' };
+      }
+    }
+    if (staffId) {
+      if (pin) {
+        execSql('UPDATE staff SET name = ?, role = ?, pin = ? WHERE id = ?', [
+          name,
+          role,
+          hashBrowserPin(pin),
+          staffId,
+        ]);
+      } else {
+        execSql('UPDATE staff SET name = ?, role = ? WHERE id = ?', [name, role, staffId]);
+      }
+    } else {
+      execSql('INSERT INTO staff (name, role, pin) VALUES (?, ?, ?)', [name, role, hashBrowserPin(pin)]);
+    }
+    return queryAll('SELECT id, name, role, created_at FROM staff ORDER BY id ASC');
   },
   async deleteStaff(id) {
     await ensureBrowserDb();
-    const target = queryOne('SELECT * FROM staff WHERE id = ?', [id]);
+    const target = queryOne('SELECT id, role FROM staff WHERE id = ?', [id]);
     if (target && target.role === 'OWNER') {
       const owners = queryOne("SELECT COUNT(*) AS cnt FROM staff WHERE role = 'OWNER'");
       if (owners && owners.cnt <= 1) return { ok: false, error: 'LAST_OWNER' };
     }
     execSql('DELETE FROM staff WHERE id = ?', [id]);
-    return { ok: true, staff: queryAll('SELECT id, name, role, pin, created_at FROM staff ORDER BY id ASC') };
+    return { ok: true, staff: queryAll('SELECT id, name, role, created_at FROM staff ORDER BY id ASC') };
   },
   async lookupPatientByMobile(mobile) {
     await ensureBrowserDb();
     const patient = queryOne('SELECT * FROM patients WHERE mobile = ?', [String(mobile || '').trim()]);
     if (!patient) return null;
-    const pastVisits = queryAll(
-      `SELECT id, visit_date, diagnosis, bp, pulse, temp, weight, spo2, medicines_json, advice, followup_days
-       FROM prescriptions WHERE patient_id = ? ORDER BY id DESC`,
-      [patient.id]
-    );
+    const pastVisits = getBrowserEnrichedVisits(patient.id);
     const totalCount = queryOne('SELECT COUNT(*) AS cnt FROM queue_tokens WHERE patient_id = ?', [patient.id]);
     return {
       patient,
@@ -471,31 +758,40 @@ const browserClinicAPI = {
   async getPatients() {
     await ensureBrowserDb();
     return queryAll(
-      `SELECT p.*, (SELECT COUNT(*) FROM queue_tokens q WHERE q.patient_id = p.id) AS total_visits
+      `SELECT p.*,
+              (SELECT COUNT(*) FROM queue_tokens q WHERE q.patient_id = p.id) AS total_visits,
+              (SELECT MAX(visit_date) FROM queue_tokens q WHERE q.patient_id = p.id) AS last_visit_date
        FROM patients p ORDER BY p.id DESC`
     );
   },
   async registerToken(payload) {
     await ensureBrowserDb();
-    const mobile = String(payload.mobile || '').trim();
+    const mobile = String(payload?.mobile || '').trim();
+    const fullName = String(payload?.full_name || '').trim().slice(0, 120);
+    if (!validateIndianMobile(mobile)) {
+      return { ok: false, error: 'INVALID_MOBILE' };
+    }
+    if (!fullName) {
+      return { ok: false, error: 'NAME_REQUIRED' };
+    }
     const visitDate = getTodayIsoDate();
     let patient = queryOne('SELECT * FROM patients WHERE mobile = ?', [mobile]);
     if (patient) {
       execSql('UPDATE patients SET full_name = ?, age = ?, gender = ?, allergies = ? WHERE id = ?', [
-        payload.full_name,
-        Number(payload.age) || 0,
+        fullName,
+        Math.max(0, Math.min(130, Number(payload.age) || 0)),
         payload.gender || 'Male',
-        payload.allergies || '',
+        String(payload.allergies || '').slice(0, 240),
         patient.id,
       ]);
       patient = queryOne('SELECT * FROM patients WHERE id = ?', [patient.id]);
     } else {
       execSql('INSERT INTO patients (mobile, full_name, age, gender, allergies) VALUES (?, ?, ?, ?, ?)', [
         mobile,
-        payload.full_name,
-        Number(payload.age) || 0,
+        fullName,
+        Math.max(0, Math.min(130, Number(payload.age) || 0)),
         payload.gender || 'Male',
-        payload.allergies || '',
+        String(payload.allergies || '').slice(0, 240),
       ]);
       patient = queryOne('SELECT * FROM patients WHERE mobile = ?', [mobile]);
     }
@@ -521,7 +817,7 @@ const browserClinicAPI = {
     await ensureBrowserDb();
     return queryQueueState(visitDate || getTodayIsoDate());
   },
-  async callNextPatient() {
+  async callNextPatient(targetQueueId = null) {
     await ensureBrowserDb();
     const visitDate = getTodayIsoDate();
     const current = queryOne(
@@ -533,10 +829,12 @@ const browserClinicAPI = {
         current.id,
       ]);
     }
-    const next = queryOne(
-      "SELECT * FROM queue_tokens WHERE visit_date = ? AND status = 'WAITING' ORDER BY token_number ASC LIMIT 1",
-      [visitDate]
-    );
+    const next = targetQueueId
+      ? queryOne('SELECT * FROM queue_tokens WHERE id = ?', [Number(targetQueueId)])
+      : queryOne(
+          "SELECT * FROM queue_tokens WHERE visit_date = ? AND status = 'WAITING' ORDER BY token_number ASC LIMIT 1",
+          [visitDate]
+        );
     if (next) {
       execSql("UPDATE queue_tokens SET status = 'SERVING', called_at = CURRENT_TIMESTAMP WHERE id = ?", [next.id]);
     }
@@ -571,10 +869,59 @@ const browserClinicAPI = {
   },
   async getPatientPastVisits(patientId) {
     await ensureBrowserDb();
-    return queryAll('SELECT * FROM prescriptions WHERE patient_id = ? ORDER BY id DESC', [patientId]);
+    return getBrowserEnrichedVisits(Number(patientId));
+  },
+  async getRxTemplates() {
+    await ensureBrowserDb();
+    ensureBrowserRxTemplatesTable();
+    return queryAll('SELECT * FROM rx_templates ORDER BY id DESC');
+  },
+  async saveRxTemplate(payload) {
+    await ensureBrowserDb();
+    ensureBrowserRxTemplatesTable();
+    const name = String(payload?.name || '').trim().slice(0, 120);
+    const diagnosis = String(payload?.diagnosis || '').trim().slice(0, 240);
+    const advice = String(payload?.advice || '').trim().slice(0, 500);
+    const followupDays = Math.max(0, Math.min(365, Number(payload?.followup_days) || 0));
+    const meds = (Array.isArray(payload?.medicines) ? payload.medicines : [])
+      .filter((m) => m && typeof m === 'object' && String(m.medicine_name || '').trim())
+      .map((m) => ({
+        medicine_name: String(m.medicine_name).trim(),
+        dosage: String(m.dosage || '1-0-1').trim() || '1-0-1',
+        timing: String(m.timing || 'after_food').trim() || 'after_food',
+        duration_days: Math.max(1, Number(m.duration_days) || 1),
+        qty: Math.max(1, Number(m.qty) || 1),
+      }));
+    if (!name || meds.length === 0) {
+      return { ok: false, error: 'INVALID_TEMPLATE' };
+    }
+    if (payload.id) {
+      execSql(
+        `UPDATE rx_templates SET name = ?, diagnosis = ?, medicines_json = ?, advice = ?, followup_days = ? WHERE id = ?`,
+        [name, diagnosis, JSON.stringify(meds), advice, followupDays, Number(payload.id)]
+      );
+    } else {
+      execSql(
+        `INSERT INTO rx_templates (name, diagnosis, medicines_json, advice, followup_days) VALUES (?, ?, ?, ?, ?)`,
+        [name, diagnosis, JSON.stringify(meds), advice, followupDays]
+      );
+    }
+    const templates = queryAll('SELECT * FROM rx_templates ORDER BY id DESC');
+    return { ok: true, template: templates[0] || null, templates };
+  },
+  async deleteRxTemplate(id) {
+    await ensureBrowserDb();
+    ensureBrowserRxTemplatesTable();
+    execSql('DELETE FROM rx_templates WHERE id = ?', [Number(id)]);
+    return { ok: true, templates: queryAll('SELECT * FROM rx_templates ORDER BY id DESC') };
   },
   async saveConsultation(payload) {
     await ensureBrowserDb();
+    const queueId = payload?.queue_id ? Number(payload.queue_id) : null;
+    const patientId = Number(payload?.patient_id);
+    if (!patientId) {
+      return { ok: false, error: 'INVALID_PAYLOAD' };
+    }
     const visitDate = getTodayIsoDate();
     const followupDays = Math.max(0, Number(payload.followup_days) || 0);
     let followupDate = '';
@@ -586,44 +933,74 @@ const browserClinicAPI = {
     const meds = Array.isArray(payload.medicines) ? payload.medicines : [];
     let calculatedMedCharges = 0;
     for (const med of meds) {
-      const inv = queryOne('SELECT * FROM medicines WHERE LOWER(name) = LOWER(?) LIMIT 1', [med.medicine_name]);
+      const medName = String(med?.medicine_name || '').trim();
+      if (!medName) continue;
+      const inv = queryOne('SELECT * FROM medicines WHERE LOWER(name) = LOWER(?) LIMIT 1', [medName]);
       const qty = Math.max(1, Number(med.qty) || 1);
       if (inv) {
-        calculatedMedCharges += Number(inv.mrp || 0);
+        calculatedMedCharges += Math.max(0, Number(inv.mrp) || 0);
         const newQty = Math.max(0, Number(inv.stock_qty) - qty);
         execSql('UPDATE medicines SET stock_qty = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [newQty, inv.id]);
       }
     }
-    execSql(
-      `INSERT INTO prescriptions (
-        queue_id, patient_id, visit_date, bp, pulse, temp, weight, spo2,
-        diagnosis, medicines_json, advice, followup_days, followup_date, medicine_charges
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        payload.queue_id || null,
-        payload.patient_id,
-        visitDate,
-        payload.bp || '',
-        payload.pulse || '',
-        payload.temp || '',
-        payload.weight || '',
-        payload.spo2 || '',
-        payload.diagnosis || '',
-        JSON.stringify(meds),
-        payload.advice || '',
-        followupDays,
-        followupDate,
-        Math.round(calculatedMedCharges * 100) / 100,
-      ]
-    );
-    if (payload.queue_id) {
+    const roundedMedCharges = Math.round(calculatedMedCharges * 100) / 100;
+    const existingRx = queueId ? queryOne('SELECT id FROM prescriptions WHERE queue_id = ?', [queueId]) : null;
+    let rxId;
+    if (existingRx) {
+      execSql(
+        `UPDATE prescriptions SET bp = ?, pulse = ?, temp = ?, weight = ?, spo2 = ?, diagnosis = ?,
+         medicines_json = ?, advice = ?, followup_days = ?, followup_date = ?, medicine_charges = ?
+         WHERE id = ?`,
+        [
+          String(payload.bp || ''),
+          String(payload.pulse || ''),
+          String(payload.temp || ''),
+          String(payload.weight || ''),
+          String(payload.spo2 || ''),
+          String(payload.diagnosis || ''),
+          JSON.stringify(meds),
+          String(payload.advice || ''),
+          followupDays,
+          followupDate,
+          roundedMedCharges,
+          existingRx.id,
+        ]
+      );
+      rxId = existingRx.id;
+    } else {
+      execSql(
+        `INSERT INTO prescriptions (
+          queue_id, patient_id, visit_date, bp, pulse, temp, weight, spo2,
+          diagnosis, medicines_json, advice, followup_days, followup_date, medicine_charges
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          queueId,
+          patientId,
+          visitDate,
+          String(payload.bp || ''),
+          String(payload.pulse || ''),
+          String(payload.temp || ''),
+          String(payload.weight || ''),
+          String(payload.spo2 || ''),
+          String(payload.diagnosis || ''),
+          JSON.stringify(meds),
+          String(payload.advice || ''),
+          followupDays,
+          followupDate,
+          roundedMedCharges,
+        ]
+      );
+      const inserted = queryOne('SELECT id FROM prescriptions ORDER BY id DESC LIMIT 1');
+      rxId = inserted ? inserted.id : null;
+    }
+    if (queueId) {
       execSql("UPDATE queue_tokens SET status = 'COMPLETED', completed_at = CURRENT_TIMESTAMP WHERE id = ?", [
-        payload.queue_id,
+        queueId,
       ]);
     }
-    const prescription = queryOne('SELECT * FROM prescriptions ORDER BY id DESC LIMIT 1');
+    const prescription = queryOne('SELECT * FROM prescriptions WHERE id = ?', [rxId]);
     const queueState = notifyQueueChange();
-    return { prescription, queueState };
+    return { ok: true, rxId, prescription, medicineCharges: roundedMedCharges, queueState };
   },
   async getMedicines() {
     await ensureBrowserDb();
@@ -631,31 +1008,37 @@ const browserClinicAPI = {
   },
   async saveMedicine(med) {
     await ensureBrowserDb();
-    if (med.id) {
+    const m = med || {};
+    const name = String(m.name || '').trim();
+    const batchNo = String(m.batch_no || '').trim();
+    if (!name || !batchNo) {
+      return { ok: false, error: 'INVALID_MEDICINE' };
+    }
+    if (m.id) {
       execSql(
         `UPDATE medicines SET name = ?, batch_no = ?, expiry_date = ?, stock_qty = ?, min_stock = ?, mrp = ?, supplier = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
         [
-          med.name,
-          med.batch_no,
-          med.expiry_date,
-          Number(med.stock_qty) || 0,
-          Number(med.min_stock) || 15,
-          Number(med.mrp) || 0,
-          med.supplier || '',
-          med.id,
+          name,
+          batchNo,
+          String(m.expiry_date || ''),
+          Math.max(0, Number(m.stock_qty) || 0),
+          Math.max(0, Number(m.min_stock) || 15),
+          Math.max(0, Number(m.mrp) || 0),
+          String(m.supplier || '').trim(),
+          Number(m.id),
         ]
       );
     } else {
       execSql(
         `INSERT INTO medicines (name, batch_no, expiry_date, stock_qty, min_stock, mrp, supplier) VALUES (?, ?, ?, ?, ?, ?, ?)`,
         [
-          med.name,
-          med.batch_no,
-          med.expiry_date,
-          Number(med.stock_qty) || 0,
-          Number(med.min_stock) || 15,
-          Number(med.mrp) || 0,
-          med.supplier || '',
+          name,
+          batchNo,
+          String(m.expiry_date || ''),
+          Math.max(0, Number(m.stock_qty) || 0),
+          Math.max(0, Number(m.min_stock) || 15),
+          Math.max(0, Number(m.mrp) || 0),
+          String(m.supplier || '').trim(),
         ]
       );
     }
@@ -690,6 +1073,10 @@ const browserClinicAPI = {
   },
   async createBill(payload) {
     await ensureBrowserDb();
+    const patientId = Number(payload?.patient_id);
+    if (!Number.isInteger(patientId) || patientId <= 0) {
+      return { ok: false, error: 'INVALID_PATIENT' };
+    }
     const billDate = getTodayIsoDate();
     const consultFee = Math.max(0, Number(payload.consult_fee) || 0);
     const medicineCharges = Math.max(0, Number(payload.medicine_charges) || 0);
@@ -701,7 +1088,7 @@ const browserClinicAPI = {
       [
         payload.queue_id || null,
         payload.prescription_id || null,
-        payload.patient_id,
+        patientId,
         billDate,
         consultFee,
         medicineCharges,
@@ -847,20 +1234,49 @@ const browserClinicAPI = {
        ORDER BY bill_date DESC, id DESC`
     );
   },
+  async globalSearch(query = '', role = 'OWNER') {
+    await ensureBrowserDb();
+    const patients = queryAll(
+      `SELECT p.*,
+              (SELECT COUNT(*) FROM queue_tokens q WHERE q.patient_id = p.id) AS total_visits,
+              (SELECT MAX(visit_date) FROM queue_tokens q WHERE q.patient_id = p.id) AS last_visit_date
+       FROM patients p
+       ORDER BY p.id DESC`
+    );
+    const medicines = queryAll('SELECT * FROM medicines ORDER BY name ASC');
+    const bills = queryAll(
+      `SELECT b.*, p.full_name, p.mobile
+       FROM bills b
+       JOIN patients p ON p.id = b.patient_id
+       ORDER BY b.bill_date DESC, b.id DESC`
+    );
+    return filterGlobalSearchResults({ query, patients, medicines, bills, role });
+  },
   async importBranchReport(jsonStr) {
     await ensureBrowserDb();
-    const parsed = JSON.parse(jsonStr);
-    execSql(
-      'INSERT INTO branch_reports (branch_name, report_date, total_patients, total_revenue, raw_json) VALUES (?, ?, ?, ?, ?)',
-      [
-        parsed.branch_name || 'Branch Clinic',
-        parsed.report_date || getTodayIsoDate(),
-        Number(parsed.total_patients) || 0,
-        Number(parsed.total_revenue) || 0,
-        jsonStr,
-      ]
-    );
-    return queryAll('SELECT * FROM branch_reports ORDER BY id DESC');
+    const raw = String(jsonStr || '{}');
+    if (raw.length > 256 * 1024) {
+      return { ok: false, error: 'FILE_TOO_LARGE' };
+    }
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { ok: false, error: 'INVALID_JSON' };
+      }
+      execSql(
+        'INSERT INTO branch_reports (branch_name, report_date, total_patients, total_revenue, raw_json) VALUES (?, ?, ?, ?, ?)',
+        [
+          String(parsed.branch_name || 'Branch Clinic').trim().slice(0, 120),
+          String(parsed.report_date || getTodayIsoDate()).trim().slice(0, 20),
+          Math.max(0, Number(parsed.total_patients) || 0),
+          Math.max(0, Number(parsed.total_revenue) || 0),
+          raw,
+        ]
+      );
+      return queryAll('SELECT * FROM branch_reports ORDER BY id DESC');
+    } catch {
+      return { ok: false, error: 'INVALID_JSON' };
+    }
   },
   async exportCsv(type) {
     await ensureBrowserDb();
@@ -914,11 +1330,24 @@ const browserClinicAPI = {
   async restoreBackup(fileBytes) {
     await ensureBrowserDb();
     if (!fileBytes) return { ok: false, canceled: true };
-    dbInstance = new SQLRef.Database(new Uint8Array(fileBytes));
-    persistBrowserDb();
-    notifyQueueChange();
-    notifyConfigChange();
-    return { ok: true };
+    try {
+      const bytes = new Uint8Array(fileBytes);
+      if (bytes.length > MAX_RESTORE_BYTES) return { ok: false, error: 'FILE_TOO_LARGE' };
+      if (bytes.length < 16) return { ok: false, error: 'INVALID_DB' };
+      const candidate = new SQLRef.Database(bytes);
+      if (!hasRequiredBrowserTables(candidate)) {
+        candidate.close();
+        return { ok: false, error: 'INVALID_DB' };
+      }
+      dbInstance = candidate;
+      migrateBrowserStaffPins();
+      persistBrowserDb();
+      notifyQueueChange();
+      notifyConfigChange();
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'INVALID_DB' };
+    }
   },
   async openDataFolder() {
     return { ok: true, dataDir: 'Browser Offline SQLite (localStorage)' };
@@ -994,6 +1423,9 @@ export function getClinicAPI() {
     'completeToken',
     'selectServingToken',
     'getPatientPastVisits',
+    'getRxTemplates',
+    'saveRxTemplate',
+    'deleteRxTemplate',
     'saveConsultation',
     'getMedicines',
     'saveMedicine',
@@ -1006,6 +1438,7 @@ export function getClinicAPI() {
     'getDailySummary',
     'getOwnerAnalytics',
     'getBillsHistory',
+    'globalSearch',
     'importBranchReport',
     'exportCsv',
     'createBackup',

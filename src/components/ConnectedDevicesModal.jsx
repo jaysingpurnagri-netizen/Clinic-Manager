@@ -43,7 +43,7 @@ export function ConnectedDevicesModal({ lang = 'en', api, open, onClose, deviceS
     (async () => {
       try {
         const info = await api.getNetworkInfo();
-        if (!active) return;
+        if (!active || !info || info.error || info.ok === false) return;
         setNetInfo(info);
         const base = resolveShareOrigin(info);
         const [staffPng, tvPng] = await Promise.all([

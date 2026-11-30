@@ -34,6 +34,8 @@ export default function StaffLoginGate({
       const res = await api.verifyPin(cleanPin);
       if (res?.ok && res.user) {
         onLoginSuccess(res.user);
+      } else if (res?.error === 'RATE_LIMITED') {
+        setError(t.loginRateLimited);
       } else {
         setError(t.loginInvalidPin);
       }
@@ -75,7 +77,9 @@ export default function StaffLoginGate({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          <ConnectedDevicesButton lang={lang} deviceSummary={deviceSummary} onClick={onOpenDevices} />
+          {api?.isElectron && (
+            <ConnectedDevicesButton lang={lang} deviceSummary={deviceSummary} onClick={onOpenDevices} />
+          )}
           <PWAInstallButton lang={lang} />
           <button
             type="button"

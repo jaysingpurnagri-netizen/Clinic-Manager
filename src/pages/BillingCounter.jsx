@@ -39,6 +39,15 @@ export default function BillingCounter({ lang, config, api, onQueueChange, showT
     loadData();
   }, [api]);
 
+  useEffect(() => {
+    if (!receiptModal) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') setReceiptModal(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [receiptModal]);
+
   const selectItem = (item) => {
     setSelectedPending(item);
     setConsultFee(Number(item.default_consult_fee ?? config?.consult_fee ?? 300));
@@ -60,11 +69,15 @@ export default function BillingCounter({ lang, config, api, onQueueChange, showT
       discount: billTotals.discount,
       payment_mode: paymentMode,
     });
-    if (res?.queueState) {
+    if (!res || res.error || res.ok === false || !res.bill) {
+      showToast(t.genericSaveError, 'error');
+      return;
+    }
+    if (res.queueState && !res.queueState.error) {
       onQueueChange(res.queueState);
     }
     showToast(t.billSavedToast, 'success');
-    setReceiptModal(res?.bill || null);
+    setReceiptModal(res.bill);
     setSelectedPending(null);
     await loadData();
   };

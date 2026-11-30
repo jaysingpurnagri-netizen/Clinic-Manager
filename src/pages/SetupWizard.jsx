@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Building2, Upload, Trash2, CheckCircle2, Languages, Sun, Moon } from 'lucide-react';
 import { translations } from '../i18n/translations';
+import { isValidLogoDataUrl } from '../utils/clinicLogic';
 
 export default function SetupWizard({
   lang,
@@ -31,20 +32,30 @@ export default function SetupWizard({
   const handleLogoUpload = async (e) => {
     if (api?.isElectron && !e?.target?.files) {
       const res = await api.uploadLogo();
-      if (res?.ok && res.dataUrl) {
+      if (res?.ok && res.dataUrl && isValidLogoDataUrl(res.dataUrl)) {
         setForm((prev) => ({ ...prev, logo_data_url: res.dataUrl }));
+      } else if (res && !res.canceled) {
+        showToast(t.invalidLogoError, 'error');
       }
       return;
     }
     const file = e?.target?.files?.[0];
     if (!file) return;
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 1024 * 1024) {
+      showToast(t.invalidLogoError, 'error');
+      e.target.value = '';
+      return;
+    }
     const reader = new FileReader();
     reader.onload = () => {
-      if (typeof reader.result === 'string') {
+      if (typeof reader.result === 'string' && isValidLogoDataUrl(reader.result)) {
         setForm((prev) => ({ ...prev, logo_data_url: reader.result }));
+      } else {
+        showToast(t.invalidLogoError, 'error');
       }
     };
     reader.readAsDataURL(file);
+    e.target.value = '';
   };
 
   const handleSubmit = async (e) => {
@@ -59,6 +70,12 @@ export default function SetupWizard({
         ...form,
         is_setup_complete: 1,
       });
+      if (!saved || saved.error || saved.ok === false) {
+        if (saved?.error === 'FORBIDDEN') showToast(t.ownerRequiredError, 'error');
+        else if (saved?.error === 'INVALID_LOGO') showToast(t.invalidLogoError, 'error');
+        else showToast(t.genericSaveError, 'error');
+        return;
+      }
       showToast(t.setupSavedToast, 'success');
       onComplete(saved);
     } finally {

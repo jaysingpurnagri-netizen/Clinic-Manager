@@ -14,11 +14,12 @@
     "dev:electron": "electron .",
     "build": "vite build",
     "preview": "vite preview",
-    "dist:win": "npm run build && electron-builder --win --x64 --publish never",
-    "dist:win:zip": "npm run build && electron-builder --win zip --x64 --publish never",
-    "dist:linux": "npm run build && electron-builder --linux AppImage --publish never",
+    "test": "tsx --test src/utils/clinicLogic.test.ts",
+    "dist:win": "node scripts/deploy-win.mjs --ensure-icons-only && npm run build && electron-builder --win --x64 --publish never",
+    "dist:win:zip": "node scripts/deploy-win.mjs --ensure-icons-only && npm run build && electron-builder --win zip --x64 --publish never",
+    "dist:linux": "node scripts/deploy-win.mjs --ensure-icons-only && npm run build && electron-builder --linux AppImage --publish never",
     "deploy:win": "node scripts/deploy-win.mjs",
-    "clean": "rm -rf dist dist-electron",
+    "clean": "node -e \"const fs=require('fs');fs.rmSync('dist',{recursive:true,force:true});fs.rmSync('dist-electron',{recursive:true,force:true});\"",
     "lint": "tsc --noEmit"
   },
   "dependencies": {

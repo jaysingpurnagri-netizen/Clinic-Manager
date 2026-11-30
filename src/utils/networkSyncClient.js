@@ -185,16 +185,30 @@ async function apiFetch(url, options = {}) {
   if (authToken) {
     headers.Authorization = `Bearer ${authToken}`;
   }
-  const res = await fetch(url, { ...options, headers });
-  const data = await res.json();
-  if (res.status === 401 && !url.endsWith('/api/auth/login')) {
-    authToken = null;
-    unauthorizedListeners.forEach((cb) => cb());
+  try {
+    const res = await fetch(url, { ...options, headers });
+    const rawText = await res.text();
+    let data = null;
+    if (rawText) {
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        data = null;
+      }
+    }
+    if (res.status === 401 && !url.endsWith('/api/auth/login')) {
+      authToken = null;
+      unauthorizedListeners.forEach((cb) => cb());
+    }
+    if (!res.ok) {
+      return data && typeof data === 'object'
+        ? data
+        : { ok: false, error: 'SERVER_ERROR', status: res.status };
+    }
+    return data !== null ? data : { ok: true };
+  } catch {
+    return { ok: false, error: 'NETWORK_ERROR' };
   }
-  if (!res.ok && data?.error) {
-    return data;
-  }
-  return data;
 }
 
 export const syncEvents = {
@@ -229,6 +243,10 @@ export const serverClinicAPI = {
   isNetworkSynced: true,
 
   async getConfig() {
+    if (authToken) {
+      const cfg = await apiFetch('/api/config');
+      if (cfg && !cfg.error) return cfg;
+    }
     const boot = await apiFetch('/api/public/bootstrap');
     return boot?.config || null;
   },
@@ -249,7 +267,17 @@ export const serverClinicAPI = {
     return res;
   },
   signOut() {
+    const tokenToRevoke = authToken;
     setAuthToken(null);
+    if (tokenToRevoke) {
+      fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenToRevoke}`,
+        },
+      }).catch(() => {});
+    }
   },
   async getStaff() {
     const res = await apiFetch('/api/staff');
@@ -263,6 +291,10 @@ export const serverClinicAPI = {
   },
   async lookupPatientByMobile(mobile) {
     return apiFetch(`/api/patients/lookup?mobile=${encodeURIComponent(mobile)}`);
+  },
+  async getPatients() {
+    const res = await apiFetch('/api/patients');
+    return Array.isArray(res) ? res : [];
   },
   async registerToken(payload) {
     return apiFetch('/api/queue/issue', { method: 'POST', body: JSON.stringify(payload) });
@@ -296,6 +328,16 @@ export const serverClinicAPI = {
   async getPatientPastVisits(patientId) {
     const res = await apiFetch(`/api/patients/${encodeURIComponent(patientId)}/visits`);
     return Array.isArray(res) ? res : [];
+  },
+  async getRxTemplates() {
+    const res = await apiFetch('/api/rx-templates');
+    return Array.isArray(res) ? res : [];
+  },
+  async saveRxTemplate(payload) {
+    return apiFetch('/api/rx-templates', { method: 'POST', body: JSON.stringify(payload) });
+  },
+  async deleteRxTemplate(id) {
+    return apiFetch(`/api/rx-templates/${encodeURIComponent(id)}`, { method: 'DELETE' });
   },
   async saveConsultation(payload) {
     return apiFetch('/api/consult/save', { method: 'POST', body: JSON.stringify(payload) });
@@ -344,6 +386,12 @@ export const serverClinicAPI = {
     const res = await apiFetch('/api/reports/bills');
     return Array.isArray(res) ? res : [];
   },
+  async globalSearch(query = '') {
+    const res = await apiFetch(`/api/search?q=${encodeURIComponent(String(query || ''))}`);
+    return res && !res.error && Array.isArray(res.patients)
+      ? res
+      : { patients: [], medicines: [], bills: [], totals: { patients: 0, medicines: 0, bills: 0 } };
+  },
   async importBranchReport(jsonStr) {
     return apiFetch('/api/analytics/branch', { method: 'POST', body: JSON.stringify({ jsonStr }) });
   },
@@ -375,6 +423,9 @@ export const serverClinicAPI = {
     return { ok: true, dataDir: 'Host Clinic Sync Server (data/clinic.db)' };
   },
   async getNetworkInfo() {
+    if (!authToken) {
+      return { ok: false, error: 'UNAUTHORIZED' };
+    }
     return apiFetch('/api/network-info');
   },
   async announceTv() {

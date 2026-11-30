@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { BarChart3, Upload, Download, Building2, Pill, IndianRupee, Trash2 } from 'lucide-react';
 import { translations } from '../i18n/translations';
-import { formatCurrencyINR, getTodayIsoDate } from '../utils/clinicLogic';
+import { formatCurrencyINR, getTodayIsoDate, isValidLogoDataUrl } from '../utils/clinicLogic';
 
 export default function OwnerDashboard({ lang, config, api, onConfigUpdated, showToast }) {
   const t = translations[lang] || translations.en;
@@ -57,11 +57,26 @@ export default function OwnerDashboard({ lang, config, api, onConfigUpdated, sho
   const handleImportBranchJson = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const text = await file.text();
-    await api.importBranchReport(text);
-    await loadAnalytics();
-    showToast(t.branchImportedToast, 'success');
-    e.target.value = '';
+    if (file.size > 256 * 1024) {
+      showToast(t.invalidJsonError, 'error');
+      e.target.value = '';
+      return;
+    }
+    try {
+      const text = await file.text();
+      JSON.parse(text);
+      const res = await api.importBranchReport(text);
+      if (!res || res.error || res.ok === false) {
+        showToast(res?.error === 'INVALID_JSON' ? t.invalidJsonError : t.genericSaveError, 'error');
+      } else {
+        await loadAnalytics();
+        showToast(t.branchImportedToast, 'success');
+      }
+    } catch {
+      showToast(t.invalidJsonError, 'error');
+    } finally {
+      e.target.value = '';
+    }
   };
 
   const handleLogoChange = async (e) => {
@@ -72,14 +87,28 @@ export default function OwnerDashboard({ lang, config, api, onConfigUpdated, sho
     } else {
       const file = e?.target?.files?.[0];
       if (!file) return;
+      if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 1024 * 1024) {
+        showToast(t.invalidLogoError, 'error');
+        e.target.value = '';
+        return;
+      }
       dataUrl = await new Promise((resolve) => {
         const reader = new FileReader();
         reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
         reader.readAsDataURL(file);
       });
+      e.target.value = '';
     }
     if (dataUrl) {
+      if (!isValidLogoDataUrl(dataUrl)) {
+        showToast(t.invalidLogoError, 'error');
+        return;
+      }
       const updated = await api.saveConfig({ ...config, logo_data_url: dataUrl });
+      if (!updated || updated.error || updated.ok === false) {
+        showToast(updated?.error === 'INVALID_LOGO' ? t.invalidLogoError : t.genericSaveError, 'error');
+        return;
+      }
       onConfigUpdated(updated);
       showToast(t.setupSavedToast, 'success');
     }
@@ -87,6 +116,10 @@ export default function OwnerDashboard({ lang, config, api, onConfigUpdated, sho
 
   const handleRemoveLogo = async () => {
     const updated = await api.saveConfig({ ...config, logo_data_url: '' });
+    if (!updated || updated.error || updated.ok === false) {
+      showToast(t.genericSaveError, 'error');
+      return;
+    }
     onConfigUpdated(updated);
     showToast(t.setupSavedToast, 'info');
   };
@@ -257,7 +290,7 @@ export default function OwnerDashboard({ lang, config, api, onConfigUpdated, sho
               ) : (
                 <label className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">
                   <span>{t.uploadLogoBtn}</span>
-                  <input type="file" accept="image/*" className="hidden" onChange={handleLogoChange} />
+                  <input type="file" accept="image/png,image/jpeg,image/webp" className="hidden" onChange={handleLogoChange} />
                 </label>
               )}
               {config?.logo_data_url && (

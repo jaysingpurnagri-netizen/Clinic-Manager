@@ -8,22 +8,34 @@ import {
   MessageCircle,
   AlertTriangle,
   CheckCircle2,
-  History,
+  BookmarkPlus,
+  FileText,
   X,
 } from 'lucide-react';
 import { translations } from '../i18n/translations';
 import {
+  applyPrescriptionTemplate,
   estimateDosageQuantity,
   formatPrescriptionWhatsAppText,
   getTodayIsoDate,
+  parseMedicinesJson,
+  sanitizeIndianPhoneDigits,
 } from '../utils/clinicLogic';
+import PatientMedicalHistory from '../components/PatientMedicalHistory';
 
 export default function DoctorConsult({ lang, config, api, queueState, onQueueChange, showToast }) {
   const t = translations[lang] || translations.en;
 
   const [selectedTokenId, setSelectedTokenId] = useState(null);
-  const [pastVisits, setPastVisits] = useState([]);
+  const [patientsList, setPatientsList] = useState([]);
+  const [historyPatient, setHistoryPatient] = useState(null);
+  const [historyRefreshKey, setHistoryRefreshKey] = useState(0);
   const [medicinesInventory, setMedicinesInventory] = useState([]);
+
+  const [rxTemplates, setRxTemplates] = useState([]);
+  const [showSaveTemplate, setShowSaveTemplate] = useState(false);
+  const [templateName, setTemplateName] = useState('');
+  const [savingTemplate, setSavingTemplate] = useState(false);
 
   const [vitals, setVitals] = useState({ bp: '', pulse: '', temp: '', weight: '', spo2: '' });
   const [diagnosis, setDiagnosis] = useState('');
@@ -56,17 +68,20 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
 
   useEffect(() => {
     api.getMedicines().then((list) => setMedicinesInventory(Array.isArray(list) ? list : []));
+    api.getPatients?.().then((list) => {
+      const safe = Array.isArray(list) ? list : [];
+      setPatientsList(safe);
+    });
+    api.getRxTemplates?.().then((list) => setRxTemplates(Array.isArray(list) ? list : []));
   }, [api]);
 
   useEffect(() => {
-    if (!activePatient?.patient_id) {
-      setPastVisits([]);
-      return;
+    if (activePatient) {
+      setHistoryPatient(activePatient);
+    } else if (patientsList.length > 0 && !historyPatient) {
+      setHistoryPatient(patientsList[0]);
     }
-    api
-      .getPatientPastVisits(activePatient.patient_id)
-      .then((rows) => setPastVisits(Array.isArray(rows) ? rows : []));
-  }, [activePatient?.patient_id, api]);
+  }, [activePatient, patientsList]);
 
   const filteredSuggestions = useMemo(() => {
     const q = medSearch.trim().toLowerCase();
@@ -74,10 +89,23 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
     return medicinesInventory.filter((m) => m.name.toLowerCase().includes(q)).slice(0, 8);
   }, [medSearch, medicinesInventory]);
 
+  useEffect(() => {
+    if (!showRxPreview) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') setShowRxPreview(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showRxPreview]);
+
   const handleSelectPatient = async (entry) => {
     setSelectedTokenId(entry.id);
     if (entry.status === 'WAITING') {
       const updated = await api.selectServingToken(entry.id);
+      if (!updated || updated.error || updated.ok === false) {
+        showToast(t.genericSaveError, 'error');
+        return;
+      }
       onQueueChange(updated);
     }
   };
@@ -98,6 +126,68 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
       },
     ]);
     setMedSearch('');
+  };
+
+  const handleApplyTemplate = (tpl) => {
+    const applied = applyPrescriptionTemplate(tpl, {
+      diagnosis,
+      advice,
+      followupDays,
+    });
+    setRxMedicines(applied.medicines);
+    setDiagnosis(applied.diagnosis);
+    setAdvice(applied.advice);
+    setFollowupDays(applied.followupDays);
+    showToast(`${t.templateLoadedToast} (${tpl.name})`, 'success');
+  };
+
+  const handleSaveTemplate = async () => {
+    if (!templateName.trim() || rxMedicines.length === 0) {
+      showToast(t.templateValidationError, 'error');
+      return;
+    }
+    setSavingTemplate(true);
+    try {
+      const res = await api.saveRxTemplate?.({
+        name: templateName.trim(),
+        diagnosis: diagnosis.trim(),
+        medicines: rxMedicines,
+        advice: advice.trim(),
+        followup_days: Number(followupDays) || 0,
+      });
+      if (res?.ok && Array.isArray(res.templates)) {
+        setRxTemplates(res.templates);
+        setTemplateName('');
+        setShowSaveTemplate(false);
+        showToast(t.templateSavedToast, 'success');
+      } else {
+        showToast(t.templateValidationError, 'error');
+      }
+    } finally {
+      setSavingTemplate(false);
+    }
+  };
+
+  const handleDeleteTemplate = async (id) => {
+    const res = await api.deleteRxTemplate?.(id);
+    if (res?.ok && Array.isArray(res.templates)) {
+      setRxTemplates(res.templates);
+      showToast(t.templateDeletedToast, 'info');
+    } else {
+      showToast(t.genericSaveError, 'error');
+    }
+  };
+
+  const handleCopyVisitMeds = (visit, meds) => {
+    if (!Array.isArray(meds) || meds.length === 0) return;
+    setRxMedicines(meds.map((m) => ({ ...m })));
+    if (!diagnosis.trim() && visit.diagnosis) {
+      setDiagnosis(visit.diagnosis);
+    }
+    if (!advice.trim() && visit.advice) {
+      setAdvice(visit.advice);
+    }
+    showToast(t.templateLoadedToast, 'success');
   };
 
   const handleSaveConsultation = async (openPrintAfter = false) => {
@@ -125,9 +215,17 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
         advice: advice.trim(),
         followup_days: Number(followupDays) || 0,
       });
-      if (res?.queueState) {
+      if (!res || res.error || res.ok === false) {
+        showToast(t.genericSaveError, 'error');
+        return;
+      }
+      if (res.queueState && !res.queueState.error) {
         onQueueChange(res.queueState);
       }
+      setHistoryRefreshKey((k) => k + 1);
+      api.getPatients?.().then((list) => {
+        if (Array.isArray(list)) setPatientsList(list);
+      });
       showToast(t.rxSavedToast, 'success');
       setVitals({ bp: '', pulse: '', temp: '', weight: '', spo2: '' });
       setDiagnosis('');
@@ -139,6 +237,8 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
         setPreviewSnapshot(snapshot);
         setShowRxPreview(true);
       }
+    } catch {
+      showToast(t.genericSaveError, 'error');
     } finally {
       setSaving(false);
     }
@@ -158,6 +258,11 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
 
   const handleShareWhatsApp = () => {
     if (!activePatient) return;
+    const cleanDigits = sanitizeIndianPhoneDigits(activePatient.mobile);
+    if (!cleanDigits) {
+      showToast(t.mobileInvalidError, 'error');
+      return;
+    }
     const text = formatPrescriptionWhatsAppText({
       lang,
       clinicName: clinicTitle || t.appName,
@@ -169,8 +274,11 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
       advice,
       followupDays: Number(followupDays) || 0,
     });
-    const url = `https://wa.me/91${activePatient.mobile}?text=${encodeURIComponent(text)}`;
-    window.open(url, '_blank', 'noopener,noreferrer');
+    const url = `https://wa.me/91${cleanDigits}?text=${encodeURIComponent(text)}`;
+    const win = window.open(url, '_blank', 'noopener,noreferrer');
+    if (!win) {
+      showToast(t.popupBlockedToast, 'info');
+    }
   };
 
   return (
@@ -222,42 +330,15 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
             )}
           </div>
 
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
-            <div className="flex items-center gap-2 mb-3">
-              <History className="w-4 h-4 text-teal-600 dark:text-teal-400" />
-              <h2 className="font-semibold text-sm">{t.pastVisitsTitle}</h2>
-            </div>
-            {pastVisits.length === 0 ? (
-              <p className="text-xs text-slate-500 dark:text-slate-400">{t.noPastVisits}</p>
-            ) : (
-              <div className="space-y-3 max-h-80 overflow-y-auto pr-1">
-                {pastVisits.map((v) => {
-                  let meds = [];
-                  try {
-                    meds = JSON.parse(v.medicines_json || '[]');
-                  } catch {
-                    meds = [];
-                  }
-                  return (
-                    <div
-                      key={v.id}
-                      className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs space-y-1"
-                    >
-                      <div className="flex items-center justify-between font-semibold">
-                        <span>{v.diagnosis || '-'}</span>
-                        <span className="font-mono tabular-nums text-slate-500">{v.visit_date}</span>
-                      </div>
-                      {meds.length > 0 && (
-                        <div className="text-slate-600 dark:text-slate-400">
-                          {meds.map((m) => `${m.medicine_name} (${m.dosage})`).join(', ')}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
+          <PatientMedicalHistory
+            lang={lang}
+            api={api}
+            selectedPatient={historyPatient}
+            patients={patientsList}
+            onSelectPatient={(p) => setHistoryPatient(p)}
+            refreshKey={historyRefreshKey}
+            onLoadVisitMeds={activePatient ? handleCopyVisitMeds : undefined}
+          />
         </div>
 
         {/* Right column: Consultation Editor */}
@@ -382,7 +463,104 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
 
               {/* Prescription Builder */}
               <div className="space-y-3 pt-2 border-t border-slate-200 dark:border-slate-800">
-                <h3 className="text-sm font-semibold">{t.rxBuilderTitle}</h3>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-sm font-semibold">{t.rxBuilderTitle}</h3>
+                  <button
+                    type="button"
+                    onClick={() => setShowSaveTemplate((v) => !v)}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-lg border border-teal-300 dark:border-teal-800 text-teal-700 dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-950/40 whitespace-nowrap"
+                  >
+                    <BookmarkPlus className="w-3.5 h-3.5" />
+                    <span>{t.saveAsTemplateBtn}</span>
+                  </button>
+                </div>
+
+                {/* Frequently Used Prescriptions (1-Click Templates) */}
+                <div
+                  data-testid="rx-templates-panel"
+                  className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200">
+                      <FileText className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
+                      <span>{t.rxTemplatesTitle}</span>
+                    </div>
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {t.rxTemplateOneClickHint}
+                    </span>
+                  </div>
+
+                  {showSaveTemplate && (
+                    <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                      <input
+                        type="text"
+                        aria-label={t.templateNamePlaceholder}
+                        value={templateName}
+                        onChange={(e) => setTemplateName(e.target.value)}
+                        placeholder={t.templateNamePlaceholder}
+                        className="flex-1 px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-500"
+                      />
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={savingTemplate}
+                          onClick={handleSaveTemplate}
+                          className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-teal-600 hover:bg-teal-700 text-white disabled:opacity-60 whitespace-nowrap"
+                        >
+                          {t.saveTemplateBtn}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowSaveTemplate(false);
+                            setTemplateName('');
+                          }}
+                          className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                        >
+                          {t.cancel}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {rxTemplates.length === 0 ? (
+                    <p className="text-xs text-slate-500 dark:text-slate-400">{t.noRxTemplates}</p>
+                  ) : (
+                    <div className="flex flex-wrap gap-2">
+                      {rxTemplates.map((tpl) => {
+                        const medCount = parseMedicinesJson(tpl.medicines_json).length;
+                        return (
+                          <div
+                            key={tpl.id}
+                            className="inline-flex items-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 overflow-hidden"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => handleApplyTemplate(tpl)}
+                              className="px-2.5 py-1.5 text-left hover:bg-teal-50 dark:hover:bg-teal-950/40 transition-colors"
+                            >
+                              <div className="text-xs font-semibold text-slate-800 dark:text-slate-100 leading-tight">
+                                {tpl.name}
+                              </div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                                {medCount} {t.medsCountUnit}
+                                {tpl.diagnosis ? ` · ${tpl.diagnosis}` : ''}
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`${t.delete} ${tpl.name}`}
+                              onClick={() => handleDeleteTemplate(tpl.id)}
+                              className="px-2 py-2 text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 border-l border-slate-200 dark:border-slate-800 self-stretch flex items-center"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-12 gap-2">
                   <div className="md:col-span-5">

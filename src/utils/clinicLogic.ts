@@ -195,7 +195,11 @@ export function estimateDosageQuantity(dosage: string, durationDays: number): nu
 }
 
 export function escapeCsvCell(value: unknown): string {
-  const str = value === null || value === undefined ? '' : String(value);
+  const isNum = typeof value === 'number';
+  let str = value === null || value === undefined ? '' : String(value);
+  if (!isNum && /^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
   if (str.includes('"') || str.includes(',') || str.includes('\n') || str.includes('\r')) {
     return `"${str.replace(/"/g, '""')}"`;
   }
@@ -214,6 +218,46 @@ export function buildCsvWithBom(
 
 export function validateIndianMobile(mobile: string): boolean {
   return /^[6-9]\d{9}$/.test(String(mobile || '').trim());
+}
+
+export function sanitizeIndianPhoneDigits(mobile: unknown): string {
+  const digits = String(mobile || '').replace(/\D/g, '');
+  if (/^[6-9]\d{9}$/.test(digits)) return digits;
+  if (/^91[6-9]\d{9}$/.test(digits)) return digits.slice(2);
+  return '';
+}
+
+export function isValidIsoDate(value: unknown): boolean {
+  const str = String(value || '').trim();
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(str);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return (
+    dt.getUTCFullYear() === year &&
+    dt.getUTCMonth() === month - 1 &&
+    dt.getUTCDate() === day
+  );
+}
+
+const SAFE_LOGO_DATA_URL_RE = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/;
+const MAX_LOGO_DATA_URL_LENGTH = 1_500_000;
+
+export function isValidLogoDataUrl(value: unknown): boolean {
+  if (value === null || value === undefined || value === '') return true;
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed) return true;
+  if (trimmed.length > MAX_LOGO_DATA_URL_LENGTH) return false;
+  return SAFE_LOGO_DATA_URL_RE.test(trimmed);
+}
+
+export function sanitizeLogoDataUrl(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  return isValidLogoDataUrl(trimmed) ? trimmed : '';
 }
 
 export function formatCurrencyINR(amount: number): string {
@@ -472,3 +516,337 @@ export function computeRevenueReport(
   };
 }
 
+export interface RxTemplateRecord {
+  id?: number;
+  name: string;
+  diagnosis: string;
+  medicines_json?: string;
+  medicines?: PrescriptionLine[];
+  advice: string;
+  followup_days: number;
+  created_at?: string;
+}
+
+export function parseMedicinesJson(
+  raw: string | PrescriptionLine[] | null | undefined
+): PrescriptionLine[] {
+  let list: unknown[] = [];
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        list = parsed;
+      }
+    } catch {
+      return [];
+    }
+  }
+
+  return list
+    .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
+    .map((item): PrescriptionLine | null => {
+      const name = String(item.medicine_name || '').trim();
+      if (!name) return null;
+      const dosage = String(item.dosage || '1-0-1').trim() || '1-0-1';
+      const timing = String(item.timing || 'after_food').trim() || 'after_food';
+      const durationDays = Math.max(1, Number(item.duration_days) || 1);
+      const qty =
+        Number(item.qty) > 0
+          ? Math.round(Number(item.qty))
+          : estimateDosageQuantity(dosage, durationDays);
+      return {
+        medicine_name: name,
+        dosage,
+        timing,
+        duration_days: durationDays,
+        qty,
+      };
+    })
+    .filter((m): m is PrescriptionLine => m !== null);
+}
+
+export function applyPrescriptionTemplate(
+  template: RxTemplateRecord,
+  current?: { diagnosis?: string; advice?: string; followupDays?: number }
+): {
+  medicines: PrescriptionLine[];
+  diagnosis: string;
+  advice: string;
+  followupDays: number;
+} {
+  const sourceMeds =
+    Array.isArray(template.medicines) && template.medicines.length > 0
+      ? template.medicines
+      : template.medicines_json;
+  const medicines = parseMedicinesJson(sourceMeds);
+  const currentDiag = String(current?.diagnosis || '').trim();
+  const currentAdvice = String(current?.advice || '').trim();
+  const currentFollowup = Number(current?.followupDays) || 0;
+
+  return {
+    medicines,
+    diagnosis: currentDiag || String(template.diagnosis || '').trim(),
+    advice: currentAdvice || String(template.advice || '').trim(),
+    followupDays: currentFollowup > 0 ? currentFollowup : Math.max(0, Number(template.followup_days) || 0),
+  };
+}
+
+export function mergeTemplateMedicines(
+  existing: PrescriptionLine[],
+  incoming: PrescriptionLine[]
+): PrescriptionLine[] {
+  const result = [...parseMedicinesJson(existing)];
+  const seen = new Set(result.map((m) => m.medicine_name.toLowerCase()));
+  for (const med of parseMedicinesJson(incoming)) {
+    const key = med.medicine_name.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(med);
+    }
+  }
+  return result;
+}
+
+export function validateStaffPin(pin: string): boolean {
+  return /^\d{4,6}$/.test(String(pin || '').trim());
+}
+
+export function calculateConsultationMedicineCharges(
+  prescribed: Array<{ medicine_name?: string }>,
+  inventory: Array<{ name?: string; mrp?: number }>
+): number {
+  if (!Array.isArray(prescribed) || !Array.isArray(inventory)) return 0;
+  let total = 0;
+  for (const med of prescribed) {
+    const medName = String(med?.medicine_name || '').trim().toLowerCase();
+    if (!medName) continue;
+    const inv = inventory.find((item) => String(item?.name || '').trim().toLowerCase() === medName);
+    if (inv) {
+      total += Math.max(0, Number(inv.mrp) || 0);
+    }
+  }
+  return Math.round(total * 100) / 100;
+}
+
+export interface GlobalSearchPatient {
+  id: number;
+  full_name: string;
+  mobile: string;
+  age?: number;
+  gender?: string;
+  allergies?: string;
+  total_visits?: number;
+  last_visit_date?: string;
+}
+
+export interface GlobalSearchMedicine {
+  id: number;
+  name: string;
+  batch_no: string;
+  expiry_date?: string;
+  stock_qty: number;
+  min_stock?: number;
+  mrp: number;
+  supplier?: string;
+}
+
+export interface GlobalSearchBill {
+  id: number;
+  patient_id?: number;
+  full_name: string;
+  mobile?: string;
+  bill_date: string;
+  consult_fee?: number;
+  medicine_charges?: number;
+  discount?: number;
+  total_amount: number;
+  payment_mode: string;
+}
+
+export interface GlobalSearchPermissions {
+  patients: boolean;
+  medicines: boolean;
+  bills: boolean;
+}
+
+export interface GlobalSearchResults {
+  patients: GlobalSearchPatient[];
+  medicines: GlobalSearchMedicine[];
+  bills: GlobalSearchBill[];
+  totals: {
+    patients: number;
+    medicines: number;
+    bills: number;
+  };
+}
+
+export type GlobalSearchFlatItem =
+  | { category: 'patient'; key: string; item: GlobalSearchPatient }
+  | { category: 'medicine'; key: string; item: GlobalSearchMedicine }
+  | { category: 'bill'; key: string; item: GlobalSearchBill };
+
+export function getGlobalSearchPermissions(role?: string | null): GlobalSearchPermissions {
+  const normalized = String(role || '').trim().toUpperCase();
+  return {
+    patients: normalized === 'OWNER' || normalized === 'DOCTOR' || normalized === 'RECEPTION',
+    medicines: normalized === 'OWNER' || normalized === 'DOCTOR' || normalized === 'PHARMACY',
+    bills: normalized === 'OWNER' || normalized === 'RECEPTION' || normalized === 'PHARMACY',
+  };
+}
+
+function scoreMatch(fields: Array<{ value: string; weight: number }>, query: string): number {
+  if (!query) return 1;
+  let bestScore = 0;
+  for (const field of fields) {
+    const text = String(field.value || '').toLowerCase();
+    if (!text) continue;
+    if (text === query) {
+      bestScore = Math.max(bestScore, field.weight + 100);
+    } else if (text.startsWith(query)) {
+      bestScore = Math.max(bestScore, field.weight + 50);
+    } else if (text.includes(query)) {
+      bestScore = Math.max(bestScore, field.weight);
+    }
+  }
+  return bestScore;
+}
+
+export function filterGlobalSearchResults(params: {
+  query?: string | null;
+  patients?: GlobalSearchPatient[];
+  medicines?: GlobalSearchMedicine[];
+  bills?: GlobalSearchBill[];
+  role?: string | null;
+  limit?: number;
+}): GlobalSearchResults {
+  const rawQuery = String(params.query || '').trim().toLowerCase();
+  const normalizedIdQuery = rawQuery.startsWith('#') ? rawQuery.slice(1).trim() : rawQuery;
+  const perms = getGlobalSearchPermissions(params.role);
+  const limit = Math.max(1, Number(params.limit) || (rawQuery ? 8 : 4));
+
+  let matchedPatients: GlobalSearchPatient[] = [];
+  let totalPatients = 0;
+  if (perms.patients && Array.isArray(params.patients)) {
+    const scored = params.patients
+      .map((p, idx) => {
+        const score = rawQuery
+          ? scoreMatch(
+              [
+                { value: p.full_name, weight: 30 },
+                { value: p.mobile, weight: 25 },
+                { value: p.allergies || '', weight: 10 },
+                { value: String(p.id), weight: 15 },
+              ],
+              normalizedIdQuery || rawQuery
+            )
+          : 1;
+        return { item: p, score, idx };
+      })
+      .filter((entry) => entry.score > 0);
+    if (rawQuery) {
+      scored.sort((a, b) => b.score - a.score || a.idx - b.idx);
+    }
+    totalPatients = scored.length;
+    matchedPatients = scored.slice(0, limit).map((e) => e.item);
+  }
+
+  let matchedMedicines: GlobalSearchMedicine[] = [];
+  let totalMedicines = 0;
+  if (perms.medicines && Array.isArray(params.medicines)) {
+    const scored = params.medicines
+      .map((m, idx) => {
+        const score = rawQuery
+          ? scoreMatch(
+              [
+                { value: m.name, weight: 30 },
+                { value: m.batch_no, weight: 20 },
+                { value: m.supplier || '', weight: 10 },
+                { value: String(m.id), weight: 10 },
+              ],
+              normalizedIdQuery || rawQuery
+            )
+          : 1;
+        return { item: m, score, idx };
+      })
+      .filter((entry) => entry.score > 0);
+    if (rawQuery) {
+      scored.sort((a, b) => b.score - a.score || a.idx - b.idx);
+    }
+    totalMedicines = scored.length;
+    matchedMedicines = scored.slice(0, limit).map((e) => e.item);
+  }
+
+  let matchedBills: GlobalSearchBill[] = [];
+  let totalBills = 0;
+  if (perms.bills && Array.isArray(params.bills)) {
+    const scored = params.bills
+      .map((b, idx) => {
+        const idNumStr = String(b.id);
+        const billTag = `#${b.id}`;
+        const score = rawQuery
+          ? scoreMatch(
+              [
+                { value: billTag, weight: 35 },
+                { value: idNumStr, weight: 32 },
+                { value: b.full_name, weight: 28 },
+                { value: b.mobile || '', weight: 24 },
+                { value: b.payment_mode, weight: 15 },
+                { value: b.bill_date, weight: 12 },
+                { value: String(b.total_amount), weight: 10 },
+              ],
+              rawQuery.startsWith('#') ? normalizedIdQuery || rawQuery : rawQuery
+            )
+          : 1;
+        return { item: b, score, idx };
+      })
+      .filter((entry) => entry.score > 0);
+    if (rawQuery) {
+      scored.sort((a, b) => b.score - a.score || a.idx - b.idx);
+    }
+    totalBills = scored.length;
+    matchedBills = scored.slice(0, limit).map((e) => e.item);
+  }
+
+  return {
+    patients: matchedPatients,
+    medicines: matchedMedicines,
+    bills: matchedBills,
+    totals: {
+      patients: totalPatients,
+      medicines: totalMedicines,
+      bills: totalBills,
+    },
+  };
+}
+
+export function flattenGlobalSearchItems(results: Partial<GlobalSearchResults> | null | undefined): GlobalSearchFlatItem[] {
+  if (!results) return [];
+  const items: GlobalSearchFlatItem[] = [];
+  for (const p of results.patients || []) {
+    items.push({ category: 'patient', key: `patient-${p.id}`, item: p });
+  }
+  for (const m of results.medicines || []) {
+    items.push({ category: 'medicine', key: `medicine-${m.id}`, item: m });
+  }
+  for (const b of results.bills || []) {
+    items.push({ category: 'bill', key: `bill-${b.id}`, item: b });
+  }
+  return items;
+}
+
+export function getNextSearchHighlightIndex(
+  currentIndex: number,
+  direction: 'next' | 'prev',
+  totalCount: number
+): number {
+  if (!totalCount || totalCount <= 0) return -1;
+  if (currentIndex < 0 || currentIndex >= totalCount) {
+    return direction === 'next' ? 0 : totalCount - 1;
+  }
+  if (direction === 'next') {
+    return (currentIndex + 1) % totalCount;
+  }
+  return (currentIndex - 1 + totalCount) % totalCount;
+}

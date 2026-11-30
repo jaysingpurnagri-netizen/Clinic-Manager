@@ -52,7 +52,6 @@ export default function App() {
     typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : new URLSearchParams();
   const isTvMode = searchParams.get('tv') === '1';
   const liveTokenParam = searchParams.get('token');
-  const autostartParam = searchParams.get('autostart') === '1';
   const setupParam = searchParams.get('setup') === '1';
 
   const t = translations[lang] || translations.en;
@@ -74,8 +73,14 @@ export default function App() {
   }, [darkMode]);
 
   const refreshQueue = useCallback(async () => {
-    const state = await api.getQueueState();
-    setQueueState(state);
+    try {
+      const state = await api.getQueueState();
+      if (state && !state.error) {
+        setQueueState(state);
+      }
+    } catch {
+      // ignore transient network errors during background poll
+    }
   }, [api]);
 
   useEffect(() => {
@@ -85,22 +90,14 @@ export default function App() {
         const [cfg, qState, netInfo] = await Promise.all([
           api.getConfig(),
           api.getQueueState(),
-          api.getNetworkInfo?.(),
+          api?.isElectron ? api.getNetworkInfo?.() : Promise.resolve(null),
         ]);
         if (!mounted) return;
         setConfig(cfg);
         setQueueState(qState);
         if (netInfo?.devices) setDeviceSummary(netInfo.devices);
-        if (setupParam || (cfg && cfg.is_setup_complete === 0 && !autostartParam && !isTvMode && !liveTokenParam)) {
+        if (setupParam || (cfg && cfg.is_setup_complete === 0 && !isTvMode && !liveTokenParam)) {
           setShowSetup(true);
-        }
-        if (autostartParam) {
-          const authRes = await api.verifyPin('1234');
-          if (mounted && authRes?.ok && authRes.user) {
-            setCurrentUser(authRes.user);
-            const fullQ = await api.getQueueState();
-            if (mounted && fullQ) setQueueState(fullQ);
-          }
         }
       } finally {
         if (mounted) setLoading(false);
@@ -128,7 +125,7 @@ export default function App() {
       unsubDevices?.();
       unsubUnauthorized?.();
     };
-  }, [api, autostartParam, isTvMode, liveTokenParam, setupParam]);
+  }, [api, isTvMode, liveTokenParam, setupParam]);
 
   const toggleLang = () => setLang((prev) => (prev === 'en' ? 'mr' : 'en'));
   const toggleDark = () => setDarkMode((prev) => !prev);
@@ -210,6 +207,12 @@ export default function App() {
           onLoginSuccess={(user) => {
             setCurrentUser(user);
             refreshQueue();
+            api.getConfig?.().then((fullCfg) => {
+              if (fullCfg && !fullCfg.error) setConfig(fullCfg);
+            }).catch(() => {});
+            api.getNetworkInfo?.().then((netInfo) => {
+              if (netInfo?.devices) setDeviceSummary(netInfo.devices);
+            }).catch(() => {});
             if (user.role === 'DOCTOR') setActiveTab('consult');
             else if (user.role === 'PHARMACY') setActiveTab('pharmacy');
             else setActiveTab('reception');
@@ -247,7 +250,10 @@ export default function App() {
     if (api?.isElectron) {
       api.openTvWindow();
     } else {
-      window.open('?tv=1', '_blank', 'noopener,noreferrer');
+      const win = window.open('?tv=1', '_blank', 'noopener,noreferrer');
+      if (!win) {
+        showToast(t.popupBlockedToast, 'info');
+      }
     }
   };
 
@@ -416,7 +422,7 @@ export default function App() {
           />
         )}
         {activeTab === 'reports' && (
-          <Reports lang={lang} config={config} api={api} />
+          <Reports lang={lang} config={config} api={api} showToast={showToast} />
         )}
         {activeTab === 'settings' && (
           <DataSettings

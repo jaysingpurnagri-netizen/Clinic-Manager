@@ -32,6 +32,15 @@ export default function PharmacyStock({ lang, api, showToast }) {
     loadMedicines();
   }, [api]);
 
+  useEffect(() => {
+    if (!showPurchaseModal) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') setShowPurchaseModal(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showPurchaseModal]);
+
   const enriched = useMemo(() => {
     return medicines.map((m) => ({
       ...m,
@@ -73,7 +82,12 @@ export default function PharmacyStock({ lang, api, showToast }) {
 
   const handleSave = async (e) => {
     e.preventDefault();
-    if (!form.name.trim() || !form.batch_no.trim() || Number(form.stock_qty) < 0) {
+    if (
+      !form.name.trim() ||
+      !form.batch_no.trim() ||
+      !String(form.expiry_date || '').trim() ||
+      Number(form.stock_qty) < 0
+    ) {
       showToast(t.medValidationError, 'error');
       return;
     }
@@ -82,6 +96,11 @@ export default function PharmacyStock({ lang, api, showToast }) {
       setMedicines(updated);
       setForm(emptyForm);
       showToast(t.medSavedToast, 'success');
+    } else {
+      showToast(
+        updated?.error === 'INVALID_MEDICINE' ? t.medValidationError : t.genericSaveError,
+        'error'
+      );
     }
   };
 
@@ -90,6 +109,8 @@ export default function PharmacyStock({ lang, api, showToast }) {
     if (Array.isArray(updated)) {
       setMedicines(updated);
       showToast(t.medDeletedToast, 'info');
+    } else {
+      showToast(t.genericSaveError, 'error');
     }
   };
 

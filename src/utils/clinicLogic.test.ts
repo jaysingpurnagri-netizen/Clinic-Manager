@@ -1,15 +1,28 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  applyPrescriptionTemplate,
   buildCsvWithBom,
   calculateBillTotal,
+  calculateConsultationMedicineCharges,
   classifyStockItem,
   computeQueueStats,
   computeRevenueReport,
   estimateDosageQuantity,
+  filterGlobalSearchResults,
+  flattenGlobalSearchItems,
+  getGlobalSearchPermissions,
+  getNextSearchHighlightIndex,
   getNextTokenNumber,
   getPatientQueuePosition,
+  isValidIsoDate,
+  isValidLogoDataUrl,
+  mergeTemplateMedicines,
+  parseMedicinesJson,
+  sanitizeIndianPhoneDigits,
+  sanitizeLogoDataUrl,
   validateIndianMobile,
+  validateStaffPin,
 } from './clinicLogic';
 import { translations } from '../i18n/translations.js';
 
@@ -130,6 +143,52 @@ test('computeRevenueReport aggregates monthly and weekly billing revenue accurat
   assert.equal(empty.peakBucket, null);
 });
 
+test('parseMedicinesJson, applyPrescriptionTemplate, and mergeTemplateMedicines handle Rx templates safely', () => {
+  assert.deepEqual(parseMedicinesJson('not-valid-json'), []);
+  const parsed = parseMedicinesJson(
+    JSON.stringify([
+      { medicine_name: 'Paracetamol 650mg', dosage: '1-0-1', timing: 'after_food', duration_days: 3 },
+      { medicine_name: '' },
+    ])
+  );
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].qty, 6);
+
+  const template = {
+    name: 'Viral Fever',
+    diagnosis: 'Acute Viral Pyrexia',
+    medicines_json: JSON.stringify([
+      { medicine_name: 'Paracetamol 650mg', dosage: '1-0-1', timing: 'after_food', duration_days: 3 },
+      { medicine_name: 'Pantoprazole 40mg', dosage: '1-0-0', timing: 'before_food', duration_days: 5 },
+    ]),
+    advice: 'Plenty of fluids and rest.',
+    followup_days: 3,
+  };
+
+  const appliedBlank = applyPrescriptionTemplate(template);
+  assert.equal(appliedBlank.medicines.length, 2);
+  assert.equal(appliedBlank.diagnosis, 'Acute Viral Pyrexia');
+  assert.equal(appliedBlank.advice, 'Plenty of fluids and rest.');
+  assert.equal(appliedBlank.followupDays, 3);
+
+  const appliedPreserving = applyPrescriptionTemplate(template, {
+    diagnosis: 'Existing Diagnosis',
+    advice: 'Existing Advice',
+    followupDays: 7,
+  });
+  assert.equal(appliedPreserving.diagnosis, 'Existing Diagnosis');
+  assert.equal(appliedPreserving.advice, 'Existing Advice');
+  assert.equal(appliedPreserving.followupDays, 7);
+
+  const merged = mergeTemplateMedicines(
+    [{ medicine_name: 'Paracetamol 650mg', dosage: '1-1-1', timing: 'after_food', duration_days: 2 }],
+    appliedBlank.medicines
+  );
+  assert.equal(merged.length, 2);
+  assert.equal(merged[0].dosage, '1-1-1');
+  assert.equal(merged[1].medicine_name, 'Pantoprazole 40mg');
+});
+
 test('translations.en and translations.mr have full key parity and zero Hindi defaults in English', () => {
   const enKeys = Object.keys(translations.en).sort();
   const mrKeys = Object.keys(translations.mr).sort();
@@ -148,3 +207,127 @@ test('translations.en and translations.mr have full key parity and zero Hindi de
     }
   }
 });
+
+test('validateStaffPin and calculateConsultationMedicineCharges validate inputs and sum medicine charges', () => {
+  assert.equal(validateStaffPin('1234'), true);
+  assert.equal(validateStaffPin('123456'), true);
+  assert.equal(validateStaffPin('123'), false);
+  assert.equal(validateStaffPin('abcd'), false);
+
+  const charges = calculateConsultationMedicineCharges(
+    [{ medicine_name: 'paracetamol 650mg' }, { medicine_name: 'Unknown Med' }, { medicine_name: 'Pantoprazole 40mg' }],
+    [
+      { name: 'Paracetamol 650mg', mrp: 32 },
+      { name: 'Pantoprazole 40mg', mrp: 85 },
+    ]
+  );
+  assert.equal(charges, 117);
+});
+
+test('getGlobalSearchPermissions and filterGlobalSearchResults search patients, medicines, and bills with RBAC', () => {
+  assert.deepEqual(getGlobalSearchPermissions('OWNER'), { patients: true, medicines: true, bills: true });
+  assert.deepEqual(getGlobalSearchPermissions('DOCTOR'), { patients: true, medicines: true, bills: false });
+  assert.deepEqual(getGlobalSearchPermissions('RECEPTION'), { patients: true, medicines: false, bills: true });
+  assert.deepEqual(getGlobalSearchPermissions('PHARMACY'), { patients: false, medicines: true, bills: true });
+
+  const patients = [
+    { id: 1, full_name: 'Priya Joshi', mobile: '9876543210', allergies: 'Sulfa' },
+    { id: 2, full_name: 'Suresh Patil', mobile: '9823456789', allergies: '' },
+  ];
+  const medicines = [
+    { id: 10, name: 'Paracetamol 650mg', batch_no: 'PCM26A', stock_qty: 120, mrp: 32, supplier: 'Cipla' },
+    { id: 11, name: 'Pantoprazole 40mg', batch_no: 'PAN26B', stock_qty: 14, mrp: 85, supplier: 'Priya Pharma' },
+  ];
+  const bills = [
+    { id: 1, patient_id: 1, full_name: 'Priya Joshi', mobile: '9876543210', bill_date: '2026-11-29', total_amount: 417, payment_mode: 'UPI / Card' },
+    { id: 2, patient_id: 2, full_name: 'Suresh Patil', mobile: '9823456789', bill_date: '2026-11-30', total_amount: 300, payment_mode: 'Cash' },
+  ];
+
+  // OWNER searching "Priya" finds Patient, Medicine (supplier match), AND Bill simultaneously
+  const ownerPriya = filterGlobalSearchResults({
+    query: 'Priya',
+    patients,
+    medicines,
+    bills,
+    role: 'OWNER',
+  });
+  assert.equal(ownerPriya.patients.length, 1);
+  assert.equal(ownerPriya.patients[0].full_name, 'Priya Joshi');
+  assert.equal(ownerPriya.medicines.length, 1);
+  assert.equal(ownerPriya.medicines[0].name, 'Pantoprazole 40mg');
+  assert.equal(ownerPriya.bills.length, 1);
+  assert.equal(ownerPriya.bills[0].id, 1);
+
+  // Bill search by #id
+  const billById = filterGlobalSearchResults({
+    query: '#2',
+    patients,
+    medicines,
+    bills,
+    role: 'RECEPTION',
+  });
+  assert.equal(billById.medicines.length, 0);
+  assert.equal(billById.bills.length, 1);
+  assert.equal(billById.bills[0].full_name, 'Suresh Patil');
+
+  // DOCTOR cannot see bills
+  const doctorSearch = filterGlobalSearchResults({
+    query: 'Priya',
+    patients,
+    medicines,
+    bills,
+    role: 'DOCTOR',
+  });
+  assert.equal(doctorSearch.patients.length, 1);
+  assert.equal(doctorSearch.medicines.length, 1);
+  assert.equal(doctorSearch.bills.length, 0);
+
+  // PHARMACY cannot see patients
+  const pharmacySearch = filterGlobalSearchResults({
+    query: 'Priya',
+    patients,
+    medicines,
+    bills,
+    role: 'PHARMACY',
+  });
+  assert.equal(pharmacySearch.patients.length, 0);
+  assert.equal(pharmacySearch.medicines.length, 1);
+  assert.equal(pharmacySearch.bills.length, 1);
+
+  // Flatten and keyboard cycling
+  const flat = flattenGlobalSearchItems(ownerPriya);
+  assert.equal(flat.length, 3);
+  assert.equal(flat[0].category, 'patient');
+  assert.equal(flat[1].category, 'medicine');
+  assert.equal(flat[2].category, 'bill');
+  assert.equal(getNextSearchHighlightIndex(-1, 'next', 3), 0);
+  assert.equal(getNextSearchHighlightIndex(2, 'next', 3), 0);
+  assert.equal(getNextSearchHighlightIndex(0, 'prev', 3), 2);
+  assert.equal(getNextSearchHighlightIndex(0, 'next', 0), -1);
+});
+
+test('security helpers sanitize CSV formulas, logo data URLs, ISO dates, and phone digits', () => {
+  const dangerousCsv = buildCsvWithBom(
+    ['Name', 'Formula', 'NegativeNum'],
+    [['=HYPERLINK("http://evil.example")', '@SUM(1+1)', -42]]
+  );
+  assert.ok(dangerousCsv.includes('\'=HYPERLINK'));
+  assert.ok(dangerousCsv.includes('\'@SUM(1+1)'));
+  assert.ok(dangerousCsv.includes(',-42'));
+
+  assert.equal(isValidLogoDataUrl(''), true);
+  assert.equal(isValidLogoDataUrl('data:image/png;base64,iVBORw0KGgo='), true);
+  assert.equal(isValidLogoDataUrl('data:image/svg+xml;base64,PHN2Zz4='), false);
+  assert.equal(isValidLogoDataUrl('javascript:alert(1)'), false);
+  assert.equal(sanitizeLogoDataUrl('data:image/svg+xml,<svg onload=alert(1)>'), '');
+
+  assert.equal(isValidIsoDate('2026-11-30'), true);
+  assert.equal(isValidIsoDate('2026-02-30'), false);
+  assert.equal(isValidIsoDate('2026-11-30 OR 1=1'), false);
+
+  assert.equal(sanitizeIndianPhoneDigits('+91 98765-43210'), '9876543210');
+  assert.equal(sanitizeIndianPhoneDigits('9876543210#evil'), '9876543210');
+  assert.equal(sanitizeIndianPhoneDigits('12345'), '');
+});
+
+

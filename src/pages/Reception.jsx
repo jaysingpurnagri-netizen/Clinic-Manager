@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import {
   UserPlus,
@@ -10,12 +10,14 @@ import {
   AlertTriangle,
   RotateCcw,
   Clock,
+  History,
   X,
   ExternalLink,
 } from 'lucide-react';
 import { translations } from '../i18n/translations';
 import { validateIndianMobile } from '../utils/clinicLogic';
 import { resolveShareOrigin } from '../components/ConnectedDevicesModal';
+import PatientMedicalHistory from '../components/PatientMedicalHistory';
 
 export default function Reception({ lang, config, api, queueState, onQueueChange, showToast }) {
   const t = translations[lang] || translations.en;
@@ -31,6 +33,7 @@ export default function Reception({ lang, config, api, queueState, onQueueChange
 
   const [qrModalToken, setQrModalToken] = useState(null);
   const [qrDataUrl, setQrDataUrl] = useState('');
+  const [historyModalPatient, setHistoryModalPatient] = useState(null);
 
   const nowServing = queueState?.nowServing || null;
   const waitingList = queueState?.waitingList || [];
@@ -62,17 +65,7 @@ export default function Reception({ lang, config, api, queueState, onQueueChange
     }
   }, [mobile, api]);
 
-  // F2 shortcut to call next patient
-  useEffect(() => {
-    const onKeyDown = (e) => {
-      if (e.key === 'F2') {
-        e.preventDefault();
-        handleCallNext();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  });
+  const callNextRef = useRef(null);
 
   const handleIssueToken = async (e) => {
     e.preventDefault();
@@ -94,10 +87,14 @@ export default function Reception({ lang, config, api, queueState, onQueueChange
         complaint: complaint.trim(),
         allergies: allergies.trim(),
       });
-      if (res?.queueState) {
+      if (!res || res.error || res.ok === false || !res.token) {
+        showToast(res?.error === 'INVALID_MOBILE' ? t.mobileInvalidError : t.genericSaveError, 'error');
+        return;
+      }
+      if (res.queueState && !res.queueState.error) {
         onQueueChange(res.queueState);
       }
-      showToast(`${t.tokenIssuedToast}: #${res?.token?.token_number}`, 'success');
+      showToast(`${t.tokenIssuedToast}: #${res.token.token_number}`, 'success');
       setMobile('');
       setFullName('');
       setAge('');
@@ -105,30 +102,69 @@ export default function Reception({ lang, config, api, queueState, onQueueChange
       setComplaint('');
       setAllergies('');
       setReturningInfo(null);
+    } catch {
+      showToast(t.genericSaveError, 'error');
     } finally {
       setSubmitting(false);
     }
   };
 
   const handleCallNext = async () => {
+    if (!nowServing && waitingList.length === 0) {
+      showToast(t.noWaitingPatientToast, 'info');
+      return;
+    }
     const updated = await api.callNextPatient();
+    if (!updated || updated.error || updated.ok === false) {
+      showToast(t.genericSaveError, 'error');
+      return;
+    }
     onQueueChange(updated);
     showToast(t.queueCalledToast, 'success');
   };
 
+  callNextRef.current = handleCallNext;
+
+  // F2 shortcut to call next patient & Escape to close modals
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (e.key === 'F2') {
+        e.preventDefault();
+        callNextRef.current?.();
+      } else if (e.key === 'Escape') {
+        setQrModalToken(null);
+        setHistoryModalPatient(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
   const handleSkip = async (queueId) => {
     const updated = await api.skipToken(queueId);
+    if (!updated || updated.error || updated.ok === false) {
+      showToast(t.genericSaveError, 'error');
+      return;
+    }
     onQueueChange(updated);
     showToast(t.queueSkippedToast, 'info');
   };
 
   const handleComplete = async (queueId) => {
     const updated = await api.completeToken(queueId);
+    if (!updated || updated.error || updated.ok === false) {
+      showToast(t.genericSaveError, 'error');
+      return;
+    }
     onQueueChange(updated);
   };
 
   const handleRequeue = async (queueId) => {
     const updated = await api.requeueToken(queueId);
+    if (!updated || updated.error || updated.ok === false) {
+      showToast(t.genericSaveError, 'error');
+      return;
+    }
     onQueueChange(updated);
   };
 
@@ -205,11 +241,21 @@ export default function Reception({ lang, config, api, queueState, onQueueChange
               />
             </div>
             {returningInfo && (
-              <div className="mt-2 px-3 py-1.5 rounded-lg bg-teal-50 dark:bg-teal-950/50 border border-teal-200 dark:border-teal-900 text-xs text-teal-800 dark:text-teal-300 flex items-center justify-between">
+              <div className="mt-2 px-3 py-1.5 rounded-lg bg-teal-50 dark:bg-teal-950/50 border border-teal-200 dark:border-teal-900 text-xs text-teal-800 dark:text-teal-300 flex items-center justify-between gap-2">
                 <span>{t.returningPatientFound}</span>
-                <span className="font-semibold tabular-nums">
-                  {t.totalVisitsLabel}: {returningInfo.totalVisits}
-                </span>
+                <div className="flex items-center gap-3 shrink-0">
+                  <span className="font-semibold tabular-nums">
+                    {t.totalVisitsLabel}: {returningInfo.totalVisits}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setHistoryModalPatient(returningInfo.patient)}
+                    className="inline-flex items-center gap-1 font-semibold underline hover:no-underline"
+                  >
+                    <History className="w-3.5 h-3.5" />
+                    <span>{t.viewHistoryBtn}</span>
+                  </button>
+                </div>
               </div>
             )}
           </div>
@@ -350,6 +396,14 @@ export default function Reception({ lang, config, api, queueState, onQueueChange
                 <div className="flex items-center gap-2 shrink-0">
                   <button
                     type="button"
+                    onClick={() => setHistoryModalPatient(nowServing)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                  >
+                    <History className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
+                    <span>{t.viewHistoryBtn}</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => handleComplete(nowServing.id)}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-emerald-300 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 whitespace-nowrap"
                   >
@@ -416,6 +470,15 @@ export default function Reception({ lang, config, api, queueState, onQueueChange
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        aria-label={`${t.viewHistoryBtn} ${item.full_name}`}
+                        onClick={() => setHistoryModalPatient(item)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                      >
+                        <History className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
+                        <span>{t.viewHistoryBtn}</span>
+                      </button>
                       <button
                         type="button"
                         onClick={() => openQrModal(item.token_number)}
@@ -505,6 +568,32 @@ export default function Reception({ lang, config, api, queueState, onQueueChange
                 {t.close}
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Patient Medical History Modal */}
+      {historyModalPatient && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <div className="max-w-lg w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="font-bold text-base">{t.medicalHistoryTitle}</h3>
+              <button
+                type="button"
+                aria-label={t.close}
+                onClick={() => setHistoryModalPatient(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <PatientMedicalHistory
+              lang={lang}
+              api={api}
+              selectedPatient={historyModalPatient}
+              allowPatientSwitch={false}
+              maxHeightClass="max-h-[55vh]"
+            />
           </div>
         </div>
       )}

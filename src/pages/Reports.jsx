@@ -3,7 +3,7 @@ import { BarChart3, Download, IndianRupee, Printer, Receipt, TrendingUp, Calenda
 import { translations } from '../i18n/translations';
 import { buildCsvWithBom, computeRevenueReport, formatCurrencyINR, getTodayIsoDate } from '../utils/clinicLogic';
 
-export default function Reports({ lang, config, api }) {
+export default function Reports({ lang, config, api, showToast }) {
   const t = translations[lang] || translations.en;
 
   const [periodMode, setPeriodMode] = useState('monthly');
@@ -84,6 +84,7 @@ export default function Reports({ lang, config, api }) {
     a.download = `revenue-report-${periodMode}-${getTodayIsoDate()}.csv`;
     a.click();
     URL.revokeObjectURL(url);
+    showToast?.(t.csvExportedToast, 'success');
   };
 
   const clinicTitle =
@@ -182,7 +183,7 @@ export default function Reports({ lang, config, api }) {
             {formatCurrencyINR(report.averageRevenue)}
           </div>
           <div className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            {t.billsCountLabel}: <span className="font-mono font-semibold">{report.totalBills}</span>
+            {t.reportsTotalBillsLabel}: <span className="font-mono font-semibold">{report.totalBills}</span>
           </div>
         </div>
 

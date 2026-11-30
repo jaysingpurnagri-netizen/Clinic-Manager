@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { CalendarClock, MessageCircle, Copy, Share2, CheckCircle2, Users, FileText, IndianRupee } from 'lucide-react';
 import { translations } from '../i18n/translations';
-import { formatCurrencyINR } from '../utils/clinicLogic';
+import { formatCurrencyINR, sanitizeIndianPhoneDigits } from '../utils/clinicLogic';
 
 export default function RemindersAndSummary({ lang, config, api, showToast }) {
   const t = translations[lang] || translations.en;
@@ -32,12 +32,28 @@ export default function RemindersAndSummary({ lang, config, api, showToast }) {
     lang === 'mr' ? config?.doctor_name_mr || config?.doctor_name_en : config?.doctor_name_en;
 
   const sendWhatsAppReminder = async (item) => {
+    const cleanDigits = sanitizeIndianPhoneDigits(item.mobile);
+    if (!cleanDigits) {
+      showToast(t.mobileInvalidError, 'error');
+      return;
+    }
     const msg =
       lang === 'mr'
         ? `नमस्कार ${item.full_name}, ${clinicTitle} मधून स्मरणपत्र: तुमची पुढील तपासणी ${item.followup_date} रोजी आहे (${doctorTitle}).`
         : `Hello ${item.full_name}, reminder from ${clinicTitle}: your follow-up visit with ${doctorTitle} is due on ${item.followup_date}.`;
-    window.open(`https://wa.me/91${item.mobile}?text=${encodeURIComponent(msg)}`, '_blank', 'noopener,noreferrer');
-    await api.markFollowupReminded(item.id);
+    const win = window.open(
+      `https://wa.me/91${cleanDigits}?text=${encodeURIComponent(msg)}`,
+      '_blank',
+      'noopener,noreferrer'
+    );
+    if (!win) {
+      showToast(t.popupBlockedToast, 'info');
+    }
+    const res = await api.markFollowupReminded(item.id);
+    if (res?.error || res?.ok === false) {
+      showToast(t.genericSaveError, 'error');
+      return;
+    }
     await loadAll();
   };
 
@@ -69,7 +85,10 @@ export default function RemindersAndSummary({ lang, config, api, showToast }) {
 
   const handleShareSummaryWhatsApp = () => {
     const text = buildDailySummaryText();
-    window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank', 'noopener,noreferrer');
+    const win = window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank', 'noopener,noreferrer');
+    if (!win) {
+      showToast(t.popupBlockedToast, 'info');
+    }
   };
 
   return (

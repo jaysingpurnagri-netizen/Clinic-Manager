@@ -8,6 +8,7 @@ import {
   KeyRound,
   Plus,
   Trash2,
+  Edit3,
   Settings,
 } from 'lucide-react';
 import { translations } from '../i18n/translations';
@@ -16,6 +17,7 @@ export default function DataSettings({ lang, config, api, onOpenSetup, showToast
   const t = translations[lang] || translations.en;
 
   const [staffList, setStaffList] = useState([]);
+  const [editingStaffId, setEditingStaffId] = useState(null);
   const [staffName, setStaffName] = useState('');
   const [staffRole, setStaffRole] = useState('RECEPTION');
   const [staffPin, setStaffPin] = useState('');
@@ -33,6 +35,8 @@ export default function DataSettings({ lang, config, api, onOpenSetup, showToast
     const res = await api.createBackup();
     if (res?.ok) {
       showToast(`${t.backupSuccessToast} (${res.filePath})`, 'success');
+    } else if (!res?.canceled) {
+      showToast(t.genericSaveError, 'error');
     }
   };
 
@@ -40,6 +44,8 @@ export default function DataSettings({ lang, config, api, onOpenSetup, showToast
     const res = await api.backupToCustomFolder();
     if (res?.ok) {
       showToast(`${t.backupSuccessToast} (${res.filePath})`, 'success');
+    } else if (!res?.canceled) {
+      showToast(t.genericSaveError, 'error');
     }
   };
 
@@ -48,44 +54,76 @@ export default function DataSettings({ lang, config, api, onOpenSetup, showToast
     if (res?.ok) {
       showToast(t.restoreSuccessToast, 'success');
       setTimeout(() => window.location.reload(), 800);
+    } else if (!res?.canceled) {
+      showToast(res?.error === 'INVALID_DB' ? t.invalidDbBackupError : t.genericSaveError, 'error');
     }
   };
 
   const handleRestoreBrowserFile = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const buf = await file.arrayBuffer();
-    const res = await api.restoreBackup(buf);
-    if (res?.ok) {
-      showToast(t.restoreSuccessToast, 'success');
-      setTimeout(() => window.location.reload(), 800);
+    if (file.size > 10 * 1024 * 1024) {
+      showToast(t.restoreFileTooLargeError, 'error');
+      e.target.value = '';
+      return;
     }
-    e.target.value = '';
+    try {
+      const buf = await file.arrayBuffer();
+      const res = await api.restoreBackup(buf);
+      if (res?.ok) {
+        showToast(t.restoreSuccessToast, 'success');
+        setTimeout(() => window.location.reload(), 800);
+      } else if (res?.error === 'FILE_TOO_LARGE') {
+        showToast(t.restoreFileTooLargeError, 'error');
+      } else {
+        showToast(res?.error === 'INVALID_DB' ? t.invalidDbBackupError : t.genericSaveError, 'error');
+      }
+    } catch {
+      showToast(t.invalidDbBackupError, 'error');
+    } finally {
+      e.target.value = '';
+    }
   };
 
   const handleExportCsv = async (type) => {
     const res = await api.exportCsv(type);
     if (res?.ok) {
       showToast(`${t.csvExportedToast} (${res.filePath})`, 'success');
+    } else {
+      showToast(t.genericSaveError, 'error');
     }
+  };
+
+  const resetStaffForm = () => {
+    setEditingStaffId(null);
+    setStaffName('');
+    setStaffRole('RECEPTION');
+    setStaffPin('');
   };
 
   const handleSaveStaff = async (e) => {
     e.preventDefault();
-    if (!staffName.trim() || !/^\d{4,6}$/.test(staffPin.trim())) {
+    const cleanPin = staffPin.trim();
+    if (!staffName.trim() || (!editingStaffId && !/^\d{4,6}$/.test(cleanPin)) || (editingStaffId && cleanPin && !/^\d{4,6}$/.test(cleanPin))) {
       showToast(t.pinFormatError, 'error');
       return;
     }
     const updated = await api.saveStaff({
+      ...(editingStaffId ? { id: editingStaffId } : {}),
       name: staffName.trim(),
       role: staffRole,
-      pin: staffPin.trim(),
+      ...(cleanPin ? { pin: cleanPin } : {}),
     });
     if (Array.isArray(updated)) {
       setStaffList(updated);
-      setStaffName('');
-      setStaffPin('');
+      resetStaffForm();
       showToast(t.staffSavedToast, 'success');
+    } else if (updated?.error === 'DUPLICATE_PIN') {
+      showToast(t.duplicatePinError, 'error');
+    } else if (updated?.error === 'INVALID_STAFF_INPUT') {
+      showToast(t.pinFormatError, 'error');
+    } else {
+      showToast(t.genericSaveError, 'error');
     }
   };
 
@@ -95,8 +133,16 @@ export default function DataSettings({ lang, config, api, onOpenSetup, showToast
       showToast(t.cannotDeleteLastOwner, 'error');
       return;
     }
+    if (res?.error || res?.ok === false) {
+      showToast(t.genericSaveError, 'error');
+      return;
+    }
     if (Array.isArray(res?.staff)) {
       setStaffList(res.staff);
+      if (editingStaffId === id) {
+        resetStaffForm();
+      }
+      showToast(t.staffDeletedToast, 'info');
     }
   };
 
@@ -271,42 +317,67 @@ export default function DataSettings({ lang, config, api, onOpenSetup, showToast
               </label>
               <input
                 id="staff-pin"
-                type="text"
+                type="password"
                 inputMode="numeric"
                 maxLength={6}
+                placeholder={editingStaffId ? t.staffPinEditHint : '4–6 digits'}
                 value={staffPin}
                 onChange={(e) => setStaffPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
                 className="w-full px-3 py-2 text-sm font-mono tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
               />
             </div>
-            <div className="sm:col-span-12">
+            <div className="sm:col-span-12 flex flex-wrap items-center gap-2">
               <button
                 type="submit"
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold rounded-lg bg-teal-600 hover:bg-teal-700 text-white"
               >
                 <Plus className="w-4 h-4" />
-                <span>{t.addStaffBtn}</span>
+                <span>{editingStaffId ? t.updateStaffBtn : t.addStaffBtn}</span>
               </button>
+              {editingStaffId && (
+                <button
+                  type="button"
+                  onClick={resetStaffForm}
+                  className="px-4 py-2 text-sm font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  {t.cancel}
+                </button>
+              )}
             </div>
           </form>
 
           <div className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
             {staffList.map((s) => (
-              <div key={s.id} className="py-2.5 flex items-center justify-between">
-                <div>
-                  <div className="font-semibold">{s.name}</div>
+              <div key={s.id} className="py-2.5 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="font-semibold truncate">{s.name}</div>
                   <div className="text-xs text-slate-500 dark:text-slate-400">
-                    {roleLabel(s.role)} · PIN: <span className="font-mono tabular-nums">{s.pin}</span>
+                    {roleLabel(s.role)} · <span className="font-mono">{t.pinNotShownHint}</span>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  aria-label={`${t.delete} ${s.name}`}
-                  onClick={() => handleDeleteStaff(s.id)}
-                  className="p-1.5 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    aria-label={`${t.edit} ${s.name}`}
+                    onClick={() => {
+                      setEditingStaffId(s.id);
+                      setStaffName(s.name || '');
+                      setStaffRole(s.role || 'RECEPTION');
+                      setStaffPin('');
+                    }}
+                    className="p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
+                  >
+                    <Edit3 className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`${t.delete} ${s.name}`}
+                    onClick={() => handleDeleteStaff(s.id)}
+                    className="p-1.5 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
             ))}
           </div>

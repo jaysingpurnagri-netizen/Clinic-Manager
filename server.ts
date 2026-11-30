@@ -7,7 +7,13 @@ import express from 'express';
 import initSqlJs from 'sql.js';
 
 const require = createRequire(import.meta.url);
-const { attachClinicSyncServer, getTodayIsoDate } = require('./server/clinicLanServer.cjs');
+const {
+  attachClinicSyncServer,
+  getTodayIsoDate,
+  hashPin,
+  hasRequiredSqliteTables,
+  logSecurityEvent,
+} = require('./server/clinicLanServer.cjs');
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -165,10 +171,13 @@ function initSchemaAndSeed() {
 
   const staffCount = queryOne('SELECT COUNT(*) AS cnt FROM staff');
   if (!staffCount || staffCount.cnt === 0) {
-    db.run(`INSERT INTO staff (name, role, pin) VALUES ('Clinic Owner', 'OWNER', '1234')`);
-    db.run(`INSERT INTO staff (name, role, pin) VALUES ('Dr. Rohan Kulkarni', 'DOCTOR', '2222')`);
-    db.run(`INSERT INTO staff (name, role, pin) VALUES ('Front Desk', 'RECEPTION', '3333')`);
-    db.run(`INSERT INTO staff (name, role, pin) VALUES ('Dispensary', 'PHARMACY', '4444')`);
+    const ownerInitialPin = /^\d{4,6}$/.test(String(process.env.OWNER_PIN || '').trim())
+      ? String(process.env.OWNER_PIN).trim()
+      : '1234';
+    db.run(`INSERT INTO staff (name, role, pin) VALUES (?, 'OWNER', ?)`, ['Clinic Owner', hashPin(ownerInitialPin)]);
+    db.run(`INSERT INTO staff (name, role, pin) VALUES (?, 'DOCTOR', ?)`, ['Dr. Rohan Kulkarni', hashPin('2222')]);
+    db.run(`INSERT INTO staff (name, role, pin) VALUES (?, 'RECEPTION', ?)`, ['Front Desk', hashPin('3333')]);
+    db.run(`INSERT INTO staff (name, role, pin) VALUES (?, 'PHARMACY', ?)`, ['Dispensary', hashPin('4444')]);
   }
 
   const medCount = queryOne('SELECT COUNT(*) AS cnt FROM medicines');
@@ -256,7 +265,21 @@ async function startServer() {
   initSchemaAndSeed();
 
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', true);
+
+  if (isProduction && process.env.FORCE_HTTPS === 'true') {
+    app.use((req, res, next) => {
+      const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+      const host = String(req.headers.host || '').split(':')[0];
+      const isLocal = host === 'localhost' || host === '127.0.0.1';
+      if (proto === 'http' && !isLocal && req.headers.host) {
+        return res.redirect(301, `https://${req.headers.host}${req.originalUrl}`);
+      }
+      return next();
+    });
+  }
+
   const httpServer = http.createServer(app);
 
   attachClinicSyncServer(
@@ -268,7 +291,12 @@ async function startServer() {
       execSql,
       exportDbBytes: () => db.export(),
       replaceDbBytes: (buf: Buffer) => {
-        db = new SQLRef.Database(new Uint8Array(buf));
+        const candidate = new SQLRef.Database(new Uint8Array(buf));
+        if (!hasRequiredSqliteTables(candidate)) {
+          candidate.close();
+          throw new Error('INVALID_DB');
+        }
+        db = candidate;
         saveDbToDisk();
       },
       getDataInfo: () => ({ db_path: DB_PATH, data_dir: DATA_DIR }),
@@ -283,18 +311,29 @@ async function startServer() {
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+        allowedHosts: true,
+        hmr: process.env.DISABLE_HMR !== 'true',
+        ws: {
+          server: httpServer,
+          path: '/__vite_ws',
+        },
       },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    app.use(express.static(distDir, { dotfiles: 'ignore' }));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
+
+  app.use((_err: unknown, req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    logSecurityEvent('UNHANDLED_HTTP_ERROR', { path: req.path, method: req.method });
+    if (res.headersSent) return;
+    res.status(500).send('Internal Server Error');
+  });
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Clinic Manager Sync Server listening on http://0.0.0.0:${PORT}`);
