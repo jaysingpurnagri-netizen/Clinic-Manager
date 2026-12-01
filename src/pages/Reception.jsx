@@ -545,6 +545,9 @@ export default function Reception({ lang, config, api, queueState, onQueueChange
               </button>
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400">{t.qrModalDesc}</p>
+            <p className="text-[11px] font-medium text-teal-700 dark:text-teal-400 bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-900 rounded-lg px-3 py-2">
+              {t.qrMobileInstallCardTitle}: {t.installAndroidTab} &amp; {t.installIosTab}
+            </p>
             {qrDataUrl && (
               <div className="flex justify-center bg-white p-3 rounded-xl border border-slate-200">
                 <img src={qrDataUrl} alt={`Token ${qrModalToken.tokenNumber} QR`} className="w-48 h-48" />

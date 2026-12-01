@@ -296,6 +296,32 @@ export function generateInstallationCode(): string {
   return code;
 }
 
+export type MobileInstallPlatform = 'android' | 'ios' | 'desktop';
+
+export function detectMobileInstallPlatform(
+  userAgent: unknown,
+  maxTouchPoints = 0
+): MobileInstallPlatform {
+  const ua = String(userAgent || '').toLowerCase();
+  if (/iphone|ipad|ipod/.test(ua)) return 'ios';
+  if (/macintosh/.test(ua) && Number(maxTouchPoints) > 1) return 'ios';
+  if (/android/.test(ua)) return 'android';
+  return 'desktop';
+}
+
+export function buildMobileInstallUrls(baseOrigin: unknown): {
+  staffAppUrl: string;
+  tvDisplayUrl: string;
+  mobileInstallUrl: string;
+} {
+  const cleanOrigin = String(baseOrigin || 'http://localhost:3000').trim().replace(/\/+$/, '');
+  return {
+    staffAppUrl: cleanOrigin,
+    tvDisplayUrl: `${cleanOrigin}/?tv=1`,
+    mobileInstallUrl: `${cleanOrigin}/?install=1`,
+  };
+}
+
 export function formatCurrencyINR(amount: number): string {
   const val = Number(amount) || 0;
   return `₹${val.toLocaleString('en-IN', {

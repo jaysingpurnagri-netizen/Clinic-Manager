@@ -31,6 +31,7 @@ import OwnerDashboard from './pages/OwnerDashboard';
 import Reports from './pages/Reports';
 import DataSettings from './pages/DataSettings';
 import PatientLive from './pages/PatientLive';
+import MobileInstallView from './pages/MobileInstallView';
 
 export default function App() {
   const api = getClinicAPI();
@@ -47,12 +48,14 @@ export default function App() {
   const [deviceSummary, setDeviceSummary] = useState({ pc: 1, tv: 0, mobile: 0, total: 1 });
   const [showDevices, setShowDevices] = useState(false);
   const [toast, setToast] = useState(null);
+  const [dismissedInstallPage, setDismissedInstallPage] = useState(false);
 
   const searchParams =
     typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : new URLSearchParams();
   const isTvMode = searchParams.get('tv') === '1';
   const liveTokenParam = searchParams.get('token');
   const setupParam = searchParams.get('setup') === '1';
+  const isInstallMode = searchParams.get('install') === '1' && !dismissedInstallPage;
 
   const t = translations[lang] || translations.en;
 
@@ -96,7 +99,7 @@ export default function App() {
         setConfig(cfg);
         setQueueState(qState);
         if (netInfo?.devices) setDeviceSummary(netInfo.devices);
-        if (setupParam || (cfg && cfg.is_setup_complete === 0 && !isTvMode && !liveTokenParam)) {
+        if (setupParam || (cfg && cfg.is_setup_complete === 0 && !isTvMode && !liveTokenParam && !isInstallMode)) {
           setShowSetup(true);
         }
       } finally {
@@ -150,6 +153,28 @@ export default function App() {
         api={api}
         queueState={queueState}
         onRefreshQueue={refreshQueue}
+      />
+    );
+  }
+
+  // Dedicated Mobile QR Install View (?install=1)
+  if (isInstallMode) {
+    return (
+      <MobileInstallView
+        lang={lang}
+        onToggleLang={toggleLang}
+        darkMode={darkMode}
+        onToggleDark={toggleDark}
+        config={config}
+        onContinueToApp={() => {
+          if (typeof window !== 'undefined') {
+            window.history.replaceState({}, '', window.location.pathname);
+          }
+          setDismissedInstallPage(true);
+          if (config?.is_setup_complete === 0) {
+            setShowSetup(true);
+          }
+        }}
       />
     );
   }

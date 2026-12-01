@@ -2,6 +2,7 @@ import React, { useEffect } from 'react';
 import { Clock, Languages, Stethoscope, Users, CheckCircle2, AlertTriangle } from 'lucide-react';
 import { translations } from '../i18n/translations';
 import { getPatientQueuePosition } from '../utils/clinicLogic';
+import { MobileInstallOptionsCard } from '../components/PWAInstallButton';
 
 export default function PatientLive({
   lang,
@@ -108,6 +109,8 @@ export default function PatientLive({
             </div>
           </div>
         )}
+
+        <MobileInstallOptionsCard lang={lang} />
 
         <p className="text-center text-xs text-slate-400">{t.patientLiveAutoRefresh}</p>
       </div>

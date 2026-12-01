@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 import {
   applyPrescriptionTemplate,
   buildCsvWithBom,
+  buildMobileInstallUrls,
   calculateBillTotal,
   calculateConsultationMedicineCharges,
   classifyStockItem,
   computeQueueStats,
   computeRevenueReport,
+  detectMobileInstallPlatform,
   estimateDosageQuantity,
   filterGlobalSearchResults,
   flattenGlobalSearchItems,
@@ -348,3 +350,28 @@ test('installation code generator produces unique 16-character alphanumeric keys
   assert.equal(isValidInstallationCode(formatted), true);
   assert.equal(isValidInstallationCode('SHORT123'), false);
 });
+
+test('mobile install platform detector and QR URL builder support Android, iOS, and Desktop', () => {
+  assert.equal(
+    detectMobileInstallPlatform('Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36'),
+    'android'
+  );
+  assert.equal(
+    detectMobileInstallPlatform('Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1'),
+    'ios'
+  );
+  assert.equal(
+    detectMobileInstallPlatform('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15', 5),
+    'ios'
+  );
+  assert.equal(
+    detectMobileInstallPlatform('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36', 0),
+    'desktop'
+  );
+
+  const urls = buildMobileInstallUrls('http://192.168.1.45:3000/');
+  assert.equal(urls.staffAppUrl, 'http://192.168.1.45:3000');
+  assert.equal(urls.tvDisplayUrl, 'http://192.168.1.45:3000/?tv=1');
+  assert.equal(urls.mobileInstallUrl, 'http://192.168.1.45:3000/?install=1');
+});
+

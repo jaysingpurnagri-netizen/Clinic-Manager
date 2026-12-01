@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react';
+import { detectMobileInstallPlatform } from '../utils/clinicLogic';
 
 export function usePWAInstall() {
   const [deferredPrompt, setDeferredPrompt] = useState(null);
   const [isInstalled, setIsInstalled] = useState(false);
-  const [isIOS, setIsIOS] = useState(false);
+  const [platform, setPlatform] = useState('desktop');
+  const [isInsecureLan, setIsInsecureLan] = useState(false);
 
   useEffect(() => {
     const isElectron = typeof window !== 'undefined' && Boolean(window.clinicAPI?.isElectron);
@@ -13,8 +15,17 @@ export function usePWAInstall() {
       window.navigator.standalone === true;
     setIsInstalled(isStandalone);
 
-    const ua = window.navigator.userAgent.toLowerCase();
-    setIsIOS(/iphone|ipad|ipod/.test(ua));
+    const detected = detectMobileInstallPlatform(
+      window.navigator.userAgent,
+      window.navigator.maxTouchPoints || 0
+    );
+    setPlatform(detected);
+    setIsInsecureLan(
+      !isElectron &&
+        window.location.protocol === 'http:' &&
+        window.location.hostname !== 'localhost' &&
+        window.location.hostname !== '127.0.0.1'
+    );
 
     const handleBeforeInstallPrompt = (e) => {
       e.preventDefault();
@@ -50,7 +61,11 @@ export function usePWAInstall() {
   return {
     isInstallable: Boolean(deferredPrompt),
     isInstalled,
-    isIOS,
+    platform,
+    isIOS: platform === 'ios',
+    isAndroid: platform === 'android',
+    isMobile: platform === 'ios' || platform === 'android',
+    isInsecureLan,
     install,
   };
 }

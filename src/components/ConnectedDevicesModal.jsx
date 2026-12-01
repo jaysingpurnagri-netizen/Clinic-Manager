@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Monitor, Tv, Smartphone, Copy, Wifi, X, Volume2, ExternalLink } from 'lucide-react';
 import QRCode from 'qrcode';
 import { translations } from '../i18n/translations';
+import { buildMobileInstallUrls } from '../utils/clinicLogic';
 
 export function ConnectedDevicesButton({ lang = 'en', deviceSummary, onClick, compact = false }) {
   const t = translations[lang] || translations.en;
@@ -27,6 +28,7 @@ export function ConnectedDevicesModal({ lang = 'en', api, open, onClose, deviceS
   const [netInfo, setNetInfo] = useState(null);
   const [qrStaff, setQrStaff] = useState('');
   const [qrTv, setQrTv] = useState('');
+  const [qrMobileInstall, setQrMobileInstall] = useState('');
 
   useEffect(() => {
     if (!open) return undefined;
@@ -46,13 +48,16 @@ export function ConnectedDevicesModal({ lang = 'en', api, open, onClose, deviceS
         if (!active || !info || info.error || info.ok === false) return;
         setNetInfo(info);
         const base = resolveShareOrigin(info);
-        const [staffPng, tvPng] = await Promise.all([
-          QRCode.toDataURL(base, { width: 156, margin: 1 }),
-          QRCode.toDataURL(`${base}/?tv=1`, { width: 156, margin: 1 }),
+        const urls = buildMobileInstallUrls(base);
+        const [staffPng, tvPng, installPng] = await Promise.all([
+          QRCode.toDataURL(urls.staffAppUrl, { width: 156, margin: 1 }),
+          QRCode.toDataURL(urls.tvDisplayUrl, { width: 156, margin: 1 }),
+          QRCode.toDataURL(urls.mobileInstallUrl, { width: 156, margin: 1 }),
         ]);
         if (!active) return;
         setQrStaff(staffPng);
         setQrTv(tvPng);
+        setQrMobileInstall(installPng);
       } catch {
         // ignore QR errors
       }
@@ -65,7 +70,7 @@ export function ConnectedDevicesModal({ lang = 'en', api, open, onClose, deviceS
   if (!open) return null;
 
   const baseUrl = resolveShareOrigin(netInfo);
-  const tvUrl = `${baseUrl}/?tv=1`;
+  const { tvDisplayUrl: tvUrl, mobileInstallUrl } = buildMobileInstallUrls(baseUrl);
   const mobileSampleUrl = `${baseUrl}/?token=1`;
   const liveSummary = deviceSummary || netInfo?.devices || { pc: 1, tv: 0, mobile: 0, total: 1 };
 
@@ -222,6 +227,48 @@ export function ConnectedDevicesModal({ lang = 'en', api, open, onClose, deviceS
                     <span>{t.announceOnTvBtn}</span>
                   </button>
                 </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Mobile App Install QR (Android & iOS) */}
+        <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3">
+          <div className="flex items-center gap-2 font-semibold text-sm">
+            <Smartphone className="w-4 h-4 text-teal-600 dark:text-teal-400" />
+            <span>{t.qrMobileInstallTitle}</span>
+          </div>
+          <p className="text-xs text-slate-500 dark:text-slate-400">{t.qrMobileInstallHint}</p>
+          <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+            {qrMobileInstall && (
+              <img
+                src={qrMobileInstall}
+                alt="Android & iOS Install QR"
+                className="w-24 h-24 rounded-lg border border-slate-200 dark:border-slate-700 bg-white p-1 shrink-0"
+              />
+            )}
+            <div className="min-w-0 flex-1 space-y-2">
+              <div className="p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 font-mono text-xs break-all">
+                {mobileInstallUrl}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => copyText(mobileInstallUrl)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>{t.copyLinkBtn}</span>
+                </button>
+                <a
+                  href="?install=1"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-teal-600 hover:bg-teal-700 text-white"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>{t.openInstallPageBtn}</span>
+                </a>
               </div>
             </div>
           </div>
