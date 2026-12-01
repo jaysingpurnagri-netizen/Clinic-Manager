@@ -9,10 +9,14 @@ import initSqlJs from 'sql.js';
 const require = createRequire(import.meta.url);
 const {
   attachClinicSyncServer,
+  ensureInstallationCode,
+  generateInstallationCode,
   getTodayIsoDate,
   hashPin,
   hasRequiredSqliteTables,
+  isValidInstallationCode,
   logSecurityEvent,
+  normalizeInstallationCode,
 } = require('./server/clinicLanServer.cjs');
 
 const __filename = fileURLToPath(import.meta.url);
@@ -68,6 +72,7 @@ function initSchemaAndSeed() {
       consult_fee REAL DEFAULT 300,
       avg_consult_mins INTEGER DEFAULT 10,
       logo_data_url TEXT DEFAULT '',
+      installation_code TEXT DEFAULT '',
       is_setup_complete INTEGER DEFAULT 0
     );
 
@@ -161,12 +166,23 @@ function initSchemaAndSeed() {
     );
   `);
 
+  const cfgCols = queryAll('PRAGMA table_info(clinic_config)').map((c: any) => c.name);
+  if (!cfgCols.includes('installation_code')) {
+    db.run("ALTER TABLE clinic_config ADD COLUMN installation_code TEXT DEFAULT ''");
+  }
+
+  const preferredCode = normalizeInstallationCode(process.env.CLINIC_INSTALL_CODE || '');
+  const initialInstallCode = isValidInstallationCode(preferredCode) ? preferredCode : generateInstallationCode();
+
   const cfg = queryOne('SELECT * FROM clinic_config WHERE id = 1');
   if (!cfg) {
     db.run(
-      `INSERT INTO clinic_config (id, clinic_name_en, clinic_name_mr, doctor_name_en, doctor_name_mr, phone, address, consult_fee, avg_consult_mins, logo_data_url, is_setup_complete)
-       VALUES (1, 'Sahyadri Health Clinic', 'सह्याद्री हेल्थ क्लिनिक', 'Dr. Rohan Kulkarni (MBBS, MD)', 'डॉ. रोहन कुलकर्णी', '9822011223', 'Station Road, Pune 411001', 300, 10, '', 1)`
+      `INSERT INTO clinic_config (id, clinic_name_en, clinic_name_mr, doctor_name_en, doctor_name_mr, phone, address, consult_fee, avg_consult_mins, logo_data_url, installation_code, is_setup_complete)
+       VALUES (1, 'Sahyadri Health Clinic', 'सह्याद्री हेल्थ क्लिनिक', 'Dr. Rohan Kulkarni (MBBS, MD)', 'डॉ. रोहन कुलकर्णी', '9822011223', 'Station Road, Pune 411001', 300, 10, '', ?, 1)`,
+      [initialInstallCode]
     );
+  } else {
+    ensureInstallationCode(queryAll, queryOne, execSql, preferredCode);
   }
 
   const staffCount = queryOne('SELECT COUNT(*) AS cnt FROM staff');

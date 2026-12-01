@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
-import { Building2, Upload, Trash2, CheckCircle2, Languages, Sun, Moon } from 'lucide-react';
+import { Building2, Upload, Trash2, CheckCircle2, Languages, Sun, Moon, KeyRound } from 'lucide-react';
 import { translations } from '../i18n/translations';
-import { isValidLogoDataUrl } from '../utils/clinicLogic';
+import { formatInstallationCode, isValidLogoDataUrl } from '../utils/clinicLogic';
 
 export default function SetupWizard({
   lang,
@@ -120,6 +120,17 @@ export default function SetupWizard({
           onSubmit={handleSubmit}
           className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-6"
         >
+          {config?.installation_code && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs">
+              <div className="flex items-center gap-2 text-slate-600 dark:text-slate-300 font-medium">
+                <KeyRound className="w-4 h-4 text-teal-600 dark:text-teal-400 shrink-0" />
+                <span>{t.licenseStatusLabel}:</span>
+              </div>
+              <span className="font-mono font-bold tracking-wider text-teal-700 dark:text-teal-300 tabular-nums">
+                {formatInstallationCode(config.installation_code)}
+              </span>
+            </div>
+          )}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
               <label className="block text-sm font-medium mb-1.5" htmlFor="clinic_name_en">

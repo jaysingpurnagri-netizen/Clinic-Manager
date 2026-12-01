@@ -158,6 +158,35 @@ function assertNodeVersion() {
   }
 }
 
+const INSTALL_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+function generateCopyCode16() {
+  const bytes = crypto.randomBytes(16);
+  let out = '';
+  for (let i = 0; i < 16; i += 1) {
+    out += INSTALL_CODE_ALPHABET[bytes[i] % INSTALL_CODE_ALPHABET.length];
+  }
+  return out;
+}
+
+function writeCopyManifest() {
+  const args = process.argv.slice(2);
+  const flagArg = args.find((a) => a.startsWith('--copy-code='));
+  const requested = String(flagArg ? flagArg.slice('--copy-code='.length) : process.env.CLINIC_COPY_CODE || '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '');
+  const hasExplicitCode = /^[A-Z0-9]{16}$/.test(requested);
+  const buildCopyCode = hasExplicitCode ? requested : generateCopyCode16();
+  const manifest = {
+    buildCopyCode,
+    developerCopyCode: hasExplicitCode ? requested : '',
+    builtAt: new Date().toISOString(),
+  };
+  fs.mkdirSync(buildDir, { recursive: true });
+  fs.writeFileSync(path.join(buildDir, 'copy-manifest.json'), JSON.stringify(manifest, null, 2));
+  return buildCopyCode;
+}
+
 function main() {
   assertNodeVersion();
   ensureBuildIcons();
@@ -165,6 +194,8 @@ function main() {
   if (process.argv.includes('--ensure-icons-only')) {
     return;
   }
+
+  const buildCopyCode = writeCopyManifest();
 
   console.log('1/4 Cleaning old build artifacts...');
   fs.rmSync(distDir, { recursive: true, force: true });
@@ -202,6 +233,7 @@ function main() {
     throw new Error(`No Windows artifacts (.exe or .zip) produced in ${outDir}`);
   }
 
+  console.log(`\nBuild Copy Code (16-char): ${buildCopyCode}`);
   console.log('\nDeployment artifacts:');
   for (const file of artifacts) {
     const full = path.join(outDir, file);

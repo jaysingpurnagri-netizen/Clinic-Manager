@@ -73,6 +73,44 @@ function sanitizeLogoDataUrl(value) {
   return isValidLogoDataUrl(trimmed) ? trimmed : '';
 }
 
+const INSTALL_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+function normalizeInstallationCode(value) {
+  return String(value || '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '');
+}
+
+function isValidInstallationCode(value) {
+  return /^[A-Z0-9]{16}$/.test(normalizeInstallationCode(value));
+}
+
+function generateInstallationCode() {
+  const bytes = crypto.randomBytes(16);
+  let out = '';
+  for (let i = 0; i < 16; i += 1) {
+    out += INSTALL_CODE_ALPHABET[bytes[i] % INSTALL_CODE_ALPHABET.length];
+  }
+  return out;
+}
+
+function ensureInstallationCode(queryAll, queryOne, execSql, preferredCode = '') {
+  const cols = queryAll('PRAGMA table_info(clinic_config)').map((c) => c.name);
+  if (!cols.includes('installation_code')) {
+    execSql("ALTER TABLE clinic_config ADD COLUMN installation_code TEXT DEFAULT ''");
+  }
+  const cfg = queryOne('SELECT id, installation_code FROM clinic_config WHERE id = 1');
+  if (!cfg) return '';
+  if (isValidInstallationCode(cfg.installation_code)) {
+    return normalizeInstallationCode(cfg.installation_code);
+  }
+  const candidate = isValidInstallationCode(preferredCode)
+    ? normalizeInstallationCode(preferredCode)
+    : generateInstallationCode();
+  execSql('UPDATE clinic_config SET installation_code = ? WHERE id = 1', [candidate]);
+  return candidate;
+}
+
 function escapeCsvCell(value) {
   const isNum = typeof value === 'number';
   let str = value === null || value === undefined ? '' : String(value);
@@ -281,6 +319,7 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
   }
 
   migrateStaffPins(queryAll, execSql);
+  ensureInstallationCode(queryAll, queryOne, execSql, process.env.CLINIC_INSTALL_CODE || '');
 
   const revokedTokens = new Map(); // jti -> exp
   const loginFailures = new Map(); // ip -> { count, resetAt, lockedUntil }
@@ -887,10 +926,12 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     if (!isValidLogoDataUrl(p.logo_data_url)) {
       return res.status(400).json({ ok: false, error: 'INVALID_LOGO' });
     }
+    const existingCode = ensureInstallationCode(queryAll, queryOne, execSql, process.env.CLINIC_INSTALL_CODE || '');
     execSql(
       `UPDATE clinic_config SET
         clinic_name_en = ?, clinic_name_mr = ?, doctor_name_en = ?, doctor_name_mr = ?,
-        phone = ?, address = ?, consult_fee = ?, avg_consult_mins = ?, logo_data_url = ?, is_setup_complete = ?
+        phone = ?, address = ?, consult_fee = ?, avg_consult_mins = ?, logo_data_url = ?,
+        installation_code = ?, is_setup_complete = ?
       WHERE id = 1`,
       [
         clinicNameEn,
@@ -902,6 +943,7 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
         Math.max(0, Math.min(100000, Number(p.consult_fee) || 300)),
         Math.max(1, Math.min(120, Number(p.avg_consult_mins) || 10)),
         sanitizeLogoDataUrl(p.logo_data_url),
+        existingCode || generateInstallationCode(),
         p.is_setup_complete ? 1 : 0,
       ]
     );
@@ -1780,6 +1822,7 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
       }
       replaceDbBytes(buf);
       migrateStaffPins(queryAll, execSql);
+      ensureInstallationCode(queryAll, queryOne, execSql, process.env.CLINIC_INSTALL_CODE || '');
       ensureRxTemplatesTable();
       emitQueueUpdated();
       emitConfigUpdated();
@@ -1813,15 +1856,19 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
 module.exports = {
   attachClinicSyncServer,
   buildCsvWithBom,
+  ensureInstallationCode,
   escapeCsvCell,
+  generateInstallationCode,
   getLanUrls,
   getTodayIsoDate,
   hasRequiredSqliteTables,
   hashPin,
+  isValidInstallationCode,
   isValidIsoDate,
   isValidLogoDataUrl,
   logSecurityEvent,
   migrateStaffPins,
+  normalizeInstallationCode,
   sanitizeLogoDataUrl,
   sanitizeQueueForPublic,
   securityHeadersMiddleware,

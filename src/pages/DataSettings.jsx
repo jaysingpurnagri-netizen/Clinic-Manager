@@ -10,8 +10,10 @@ import {
   Trash2,
   Edit3,
   Settings,
+  Copy,
 } from 'lucide-react';
 import { translations } from '../i18n/translations';
+import { formatInstallationCode } from '../utils/clinicLogic';
 
 export default function DataSettings({ lang, config, api, onOpenSetup, showToast }) {
   const t = translations[lang] || translations.en;
@@ -180,8 +182,31 @@ export default function DataSettings({ lang, config, api, onOpenSetup, showToast
               <h2 className="font-semibold text-base">{t.dataFolderTitle}</h2>
             </div>
 
-            <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-mono break-all text-slate-600 dark:text-slate-300">
-              {config?.db_path || 'clinic.db'}
+            <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-mono break-all text-slate-600 dark:text-slate-300 space-y-1.5">
+              <div>{config?.db_path || 'clinic.db'}</div>
+              {config?.installation_code && (
+                <div className="pt-1.5 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+                  <span className="font-sans font-medium text-slate-500 dark:text-slate-400">
+                    {t.licenseStatusLabel}:{' '}
+                    <span className="font-mono font-bold text-teal-700 dark:text-teal-300">
+                      {formatInstallationCode(config.installation_code)}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(config.installation_code).then(
+                        () => showToast(t.codeCopiedToast, 'success'),
+                        () => showToast(config.installation_code, 'info')
+                      );
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-sans font-medium rounded border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+                  >
+                    <Copy className="w-3 h-3" />
+                    <span>{t.copyCodeBtn}</span>
+                  </button>
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">

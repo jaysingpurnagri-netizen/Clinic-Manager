@@ -2,8 +2,11 @@ import initSqlJs from 'sql.js';
 import {
   buildCsvWithBom,
   filterGlobalSearchResults,
+  generateInstallationCode,
   getTodayIsoDate,
+  isValidInstallationCode,
   isValidLogoDataUrl,
+  normalizeInstallationCode,
   sanitizeLogoDataUrl,
   validateIndianMobile,
   validateStaffPin,
@@ -238,6 +241,7 @@ function seedBrowserDatabase() {
       consult_fee REAL DEFAULT 300,
       avg_consult_mins INTEGER DEFAULT 10,
       logo_data_url TEXT DEFAULT '',
+      installation_code TEXT DEFAULT '',
       is_setup_complete INTEGER DEFAULT 1
     );
     CREATE TABLE IF NOT EXISTS staff (
@@ -323,12 +327,20 @@ function seedBrowserDatabase() {
 
   ensureBrowserRxTemplatesTable();
 
+  const cfgCols = queryAll('PRAGMA table_info(clinic_config)').map((c) => c.name);
+  if (!cfgCols.includes('installation_code')) {
+    dbInstance.run("ALTER TABLE clinic_config ADD COLUMN installation_code TEXT DEFAULT ''");
+  }
+
   const cfg = queryOne('SELECT * FROM clinic_config WHERE id = 1');
   if (!cfg) {
     dbInstance.run(
-      `INSERT INTO clinic_config (id, clinic_name_en, clinic_name_mr, doctor_name_en, doctor_name_mr, phone, address, consult_fee, avg_consult_mins, logo_data_url, is_setup_complete)
-       VALUES (1, 'Sahyadri Health Clinic', 'सह्याद्री हेल्थ क्लिनिक', 'Dr. Rohan Kulkarni (MBBS, MD)', 'डॉ. रोहन कुलकर्णी', '9822011223', 'Station Road, Pune 411001', 300, 10, '', 1)`
+      `INSERT INTO clinic_config (id, clinic_name_en, clinic_name_mr, doctor_name_en, doctor_name_mr, phone, address, consult_fee, avg_consult_mins, logo_data_url, installation_code, is_setup_complete)
+       VALUES (1, 'Sahyadri Health Clinic', 'सह्याद्री हेल्थ क्लिनिक', 'Dr. Rohan Kulkarni (MBBS, MD)', 'डॉ. रोहन कुलकर्णी', '9822011223', 'Station Road, Pune 411001', 300, 10, '', ?, 1)`,
+      [generateInstallationCode()]
     );
+  } else if (!isValidInstallationCode(cfg.installation_code)) {
+    execSql('UPDATE clinic_config SET installation_code = ? WHERE id = 1', [generateInstallationCode()]);
   }
 
   const staffCount = queryOne('SELECT COUNT(*) AS cnt FROM staff');
@@ -642,10 +654,15 @@ const browserClinicAPI = {
     if (payload?.logo_data_url && !isValidLogoDataUrl(payload.logo_data_url)) {
       return { ok: false, error: 'INVALID_LOGO' };
     }
+    const currentCfg = queryOne('SELECT installation_code FROM clinic_config WHERE id = 1');
+    const keepInstallCode = isValidInstallationCode(currentCfg?.installation_code)
+      ? normalizeInstallationCode(currentCfg.installation_code)
+      : generateInstallationCode();
     execSql(
       `UPDATE clinic_config SET
         clinic_name_en = ?, clinic_name_mr = ?, doctor_name_en = ?, doctor_name_mr = ?,
-        phone = ?, address = ?, consult_fee = ?, avg_consult_mins = ?, logo_data_url = ?, is_setup_complete = ?
+        phone = ?, address = ?, consult_fee = ?, avg_consult_mins = ?, logo_data_url = ?,
+        installation_code = ?, is_setup_complete = ?
       WHERE id = 1`,
       [
         String(payload?.clinic_name_en || '').trim().slice(0, 140),
@@ -657,6 +674,7 @@ const browserClinicAPI = {
         Math.max(0, Number(payload?.consult_fee) || 300),
         Math.max(1, Math.min(120, Number(payload?.avg_consult_mins) || 10)),
         sanitizeLogoDataUrl(payload?.logo_data_url || ''),
+        keepInstallCode,
         payload?.is_setup_complete ? 1 : 0,
       ]
     );

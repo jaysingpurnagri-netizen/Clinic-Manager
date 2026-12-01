@@ -11,13 +11,17 @@ import {
   estimateDosageQuantity,
   filterGlobalSearchResults,
   flattenGlobalSearchItems,
+  formatInstallationCode,
+  generateInstallationCode,
   getGlobalSearchPermissions,
   getNextSearchHighlightIndex,
   getNextTokenNumber,
   getPatientQueuePosition,
+  isValidInstallationCode,
   isValidIsoDate,
   isValidLogoDataUrl,
   mergeTemplateMedicines,
+  normalizeInstallationCode,
   parseMedicinesJson,
   sanitizeIndianPhoneDigits,
   sanitizeLogoDataUrl,
@@ -330,4 +334,17 @@ test('security helpers sanitize CSV formulas, logo data URLs, ISO dates, and pho
   assert.equal(sanitizeIndianPhoneDigits('12345'), '');
 });
 
-
+test('installation code generator produces unique 16-character alphanumeric keys', () => {
+  const codeA = generateInstallationCode();
+  const codeB = generateInstallationCode();
+  assert.equal(codeA.length, 16);
+  assert.equal(codeB.length, 16);
+  assert.notEqual(codeA, codeB);
+  assert.equal(/^[A-Z0-9]{16}$/.test(codeA), true);
+  assert.equal(isValidInstallationCode(codeA), true);
+  const formatted = formatInstallationCode(codeA);
+  assert.equal(formatted.length, 19);
+  assert.equal(normalizeInstallationCode(formatted), codeA);
+  assert.equal(isValidInstallationCode(formatted), true);
+  assert.equal(isValidInstallationCode('SHORT123'), false);
+});

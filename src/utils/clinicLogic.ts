@@ -260,6 +260,42 @@ export function sanitizeLogoDataUrl(value: unknown): string {
   return isValidLogoDataUrl(trimmed) ? trimmed : '';
 }
 
+const INSTALL_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+export const INSTALLATION_CODE_LENGTH = 16;
+
+export function normalizeInstallationCode(value: unknown): string {
+  const cleaned = String(value || '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '');
+  return cleaned;
+}
+
+export function isValidInstallationCode(value: unknown): boolean {
+  return /^[A-Z0-9]{16}$/.test(normalizeInstallationCode(value));
+}
+
+export function formatInstallationCode(value: unknown): string {
+  const norm = normalizeInstallationCode(value);
+  if (norm.length !== INSTALLATION_CODE_LENGTH) return String(value || '');
+  return `${norm.slice(0, 4)}-${norm.slice(4, 8)}-${norm.slice(8, 12)}-${norm.slice(12, 16)}`;
+}
+
+export function generateInstallationCode(): string {
+  const bytes = new Uint8Array(INSTALLATION_CODE_LENGTH);
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  let code = '';
+  for (let i = 0; i < INSTALLATION_CODE_LENGTH; i += 1) {
+    code += INSTALL_CODE_ALPHABET[bytes[i] % INSTALL_CODE_ALPHABET.length];
+  }
+  return code;
+}
+
 export function formatCurrencyINR(amount: number): string {
   const val = Number(amount) || 0;
   return `₹${val.toLocaleString('en-IN', {
@@ -786,18 +822,22 @@ export function filterGlobalSearchResults(params: {
         const idNumStr = String(b.id);
         const billTag = `#${b.id}`;
         const score = rawQuery
-          ? scoreMatch(
-              [
-                { value: billTag, weight: 35 },
-                { value: idNumStr, weight: 32 },
-                { value: b.full_name, weight: 28 },
-                { value: b.mobile || '', weight: 24 },
-                { value: b.payment_mode, weight: 15 },
-                { value: b.bill_date, weight: 12 },
-                { value: String(b.total_amount), weight: 10 },
-              ],
-              rawQuery.startsWith('#') ? normalizedIdQuery || rawQuery : rawQuery
-            )
+          ? rawQuery.startsWith('#')
+            ? normalizedIdQuery && idNumStr === normalizedIdQuery
+              ? 135
+              : 0
+            : scoreMatch(
+                [
+                  { value: billTag, weight: 35 },
+                  { value: idNumStr, weight: 32 },
+                  { value: b.full_name, weight: 28 },
+                  { value: b.mobile || '', weight: 24 },
+                  { value: b.payment_mode, weight: 15 },
+                  { value: b.bill_date, weight: 12 },
+                  { value: String(b.total_amount), weight: 10 },
+                ],
+                rawQuery
+              )
           : 1;
         return { item: b, score, idx };
       })

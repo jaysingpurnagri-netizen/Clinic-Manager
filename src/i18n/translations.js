@@ -279,6 +279,11 @@ export const translations = {
     importBranchJsonBtn: 'Import Branch Report',
     branchImportedToast: 'Branch report imported for comparison.',
     clinicBrandingTitle: 'Clinic Branding & Logo',
+    installationCodeTitle: 'Installation Code (Device ID & Licensing)',
+    installationCodeHint: 'Unique 16-character alphanumeric key generated for this installation. Share with the developer for support or licensing.',
+    licenseStatusLabel: 'Unique Installation Key',
+    copyCodeBtn: 'Copy Code',
+    codeCopiedToast: 'Installation code copied to clipboard.',
     patientsUnit: 'patients',
     prescriptionsUnit: 'Rx',
 
@@ -680,6 +685,11 @@ export const translations = {
     importBranchJsonBtn: 'शाखा अहवाल आयात करा',
     branchImportedToast: 'शाखा अहवाल तुलना करण्यासाठी आयात केला.',
     clinicBrandingTitle: 'क्लिनिक ब्रँडिंग व लोगो',
+    installationCodeTitle: 'इंस्टॉलेशन कोड (डिव्हाइस ओळख व परवाना)',
+    installationCodeHint: 'या इंस्टॉलेशनसाठी तयार केलेली अद्वितीय १६-अक्षरी की. सपोर्ट किंवा परवान्यासाठी हा कोड डेव्हलपरला द्या.',
+    licenseStatusLabel: 'अद्वितीय इंस्टॉलेशन की',
+    copyCodeBtn: 'कोड कॉपी करा',
+    codeCopiedToast: 'इंस्टॉलेशन कोड क्लिपबोर्डवर कॉपी केला.',
     patientsUnit: 'रुग्ण',
     prescriptionsUnit: 'प्रिस्क्रिप्शन्स',
 

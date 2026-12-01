@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { BarChart3, Upload, Download, Building2, Pill, IndianRupee, Trash2 } from 'lucide-react';
+import { BarChart3, Upload, Download, Building2, Pill, IndianRupee, Trash2, KeyRound, Copy } from 'lucide-react';
 import { translations } from '../i18n/translations';
-import { formatCurrencyINR, getTodayIsoDate, isValidLogoDataUrl } from '../utils/clinicLogic';
+import { formatCurrencyINR, formatInstallationCode, getTodayIsoDate, isValidLogoDataUrl } from '../utils/clinicLogic';
 
 export default function OwnerDashboard({ lang, config, api, onConfigUpdated, showToast }) {
   const t = translations[lang] || translations.en;
@@ -124,11 +124,64 @@ export default function OwnerDashboard({ lang, config, api, onConfigUpdated, sho
     showToast(t.setupSavedToast, 'info');
   };
 
+  const installCodeRaw = String(config?.installation_code || '').trim();
+  const installCodeDisplay = formatInstallationCode(installCodeRaw);
+
+  const handleCopyInstallCode = async () => {
+    if (!installCodeRaw) return;
+    try {
+      await navigator.clipboard.writeText(installCodeRaw);
+      showToast(t.codeCopiedToast, 'success');
+    } catch {
+      showToast(installCodeRaw, 'info');
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div>
         <h1 className="text-xl font-bold tracking-tight">{t.analyticsTitle}</h1>
         <p className="text-sm text-slate-500 dark:text-slate-400">{t.analyticsSubtitle}</p>
+      </div>
+
+      {/* Unique 16-Character Installation Code Card (Device ID & Licensing) */}
+      <div
+        data-testid="installation-code-card"
+        className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4"
+      >
+        <div className="flex items-start gap-3">
+          <div className="w-10 h-10 rounded-lg bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-400 flex items-center justify-center shrink-0">
+            <KeyRound className="w-5 h-5" />
+          </div>
+          <div>
+            <h2 className="font-semibold text-base">{t.installationCodeTitle}</h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">{t.installationCodeHint}</p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <div className="px-3.5 py-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+            <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+              {t.licenseStatusLabel}
+            </div>
+            <div
+              data-testid="installation-code-value"
+              className="text-sm sm:text-base font-mono font-bold tracking-wider text-teal-700 dark:text-teal-300 tabular-nums"
+            >
+              {installCodeDisplay || '—'}
+            </div>
+          </div>
+          {installCodeRaw && (
+            <button
+              type="button"
+              onClick={handleCopyInstallCode}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              <Copy className="w-3.5 h-3.5" />
+              <span>{t.copyCodeBtn}</span>
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">

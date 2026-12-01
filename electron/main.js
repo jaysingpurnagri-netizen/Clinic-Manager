@@ -7,12 +7,16 @@ const initSqlJs = require('sql.js');
 const {
   attachClinicSyncServer,
   buildCsvWithBom: sharedBuildCsvWithBom,
+  ensureInstallationCode,
+  generateInstallationCode,
   getLanUrls,
   hashPin,
   hasRequiredSqliteTables,
+  isValidInstallationCode,
   isValidIsoDate,
   isValidLogoDataUrl,
   migrateStaffPins,
+  normalizeInstallationCode,
   sanitizeLogoDataUrl,
   verifyPin,
 } = require('../server/clinicLanServer.cjs');
@@ -120,6 +124,7 @@ function initSchemaAndSeed() {
       consult_fee REAL DEFAULT 300,
       avg_consult_mins INTEGER DEFAULT 10,
       logo_data_url TEXT DEFAULT '',
+      installation_code TEXT DEFAULT '',
       is_setup_complete INTEGER DEFAULT 0
     );
 
@@ -215,12 +220,38 @@ function initSchemaAndSeed() {
 
   ensureRxTemplatesTable();
 
+  const cfgCols = queryAll('PRAGMA table_info(clinic_config)').map((c) => c.name);
+  if (!cfgCols.includes('installation_code')) {
+    db.run("ALTER TABLE clinic_config ADD COLUMN installation_code TEXT DEFAULT ''");
+  }
+
+  let developerCopyCode = normalizeInstallationCode(process.env.CLINIC_INSTALL_CODE || '');
+  if (!isValidInstallationCode(developerCopyCode)) {
+    try {
+      const manifestPath = path.join(__dirname, '..', 'build', 'copy-manifest.json');
+      if (fs.existsSync(manifestPath)) {
+        const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+        if (isValidInstallationCode(manifest?.developerCopyCode)) {
+          developerCopyCode = normalizeInstallationCode(manifest.developerCopyCode);
+        }
+      }
+    } catch {
+      // ignore missing/invalid copy manifest
+    }
+  }
+  const initialInstallCode = isValidInstallationCode(developerCopyCode)
+    ? developerCopyCode
+    : generateInstallationCode();
+
   const cfg = queryOne('SELECT * FROM clinic_config WHERE id = 1');
   if (!cfg) {
     db.run(
-      `INSERT INTO clinic_config (id, clinic_name_en, clinic_name_mr, doctor_name_en, doctor_name_mr, phone, address, consult_fee, avg_consult_mins, logo_data_url, is_setup_complete)
-       VALUES (1, 'Sahyadri Health Clinic', 'सह्याद्री हेल्थ क्लिनिक', 'Dr. Rohan Kulkarni (MBBS, MD)', 'डॉ. रोहन कुलकर्णी', '9822011223', 'Station Road, Pune 411001', 300, 10, '', 0)`
+      `INSERT INTO clinic_config (id, clinic_name_en, clinic_name_mr, doctor_name_en, doctor_name_mr, phone, address, consult_fee, avg_consult_mins, logo_data_url, installation_code, is_setup_complete)
+       VALUES (1, 'Sahyadri Health Clinic', 'सह्याद्री हेल्थ क्लिनिक', 'Dr. Rohan Kulkarni (MBBS, MD)', 'डॉ. रोहन कुलकर्णी', '9822011223', 'Station Road, Pune 411001', 300, 10, '', ?, 0)`,
+      [initialInstallCode]
     );
+  } else {
+    ensureInstallationCode(queryAll, queryOne, execSql, developerCopyCode);
   }
 
   const staffCount = queryOne('SELECT COUNT(*) AS cnt FROM staff');
@@ -447,6 +478,7 @@ function registerIpcHandlers() {
     if (!isValidLogoDataUrl(p.logo_data_url)) {
       return { ok: false, error: 'INVALID_LOGO' };
     }
+    const existingCode = ensureInstallationCode(queryAll, queryOne, execSql);
     execSql(
       `UPDATE clinic_config SET
         clinic_name_en = ?,
@@ -458,6 +490,7 @@ function registerIpcHandlers() {
         consult_fee = ?,
         avg_consult_mins = ?,
         logo_data_url = ?,
+        installation_code = ?,
         is_setup_complete = ?
       WHERE id = 1`,
       [
@@ -470,6 +503,7 @@ function registerIpcHandlers() {
         Math.max(0, Math.min(100000, Number(p.consult_fee) || 300)),
         Math.max(1, Math.min(120, Number(p.avg_consult_mins) || 10)),
         sanitizeLogoDataUrl(p.logo_data_url),
+        existingCode || generateInstallationCode(),
         p.is_setup_complete ? 1 : 0,
       ]
     );
