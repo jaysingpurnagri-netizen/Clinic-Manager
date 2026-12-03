@@ -330,19 +330,181 @@ export function formatCurrencyINR(amount: number): string {
   })}`;
 }
 
+export const DEFAULT_CLINIC_RX_NOTE = {
+  en: 'Please complete the full course of prescribed medicines. Bring this prescription & lab reports on your follow-up visit. Contact the clinic immediately in case of any drug allergy or emergency.',
+  mr: 'कृपया नेमून दिलेल्या औषधांचा पूर्ण कोर्स घ्यावा. पुढील भेटीच्या वेळी हे प्रिस्क्रिप्शन व तपासणी अहवाल सोबत आणावेत. कोणत्याही औषधाची अ‍ॅलर्जी किंवा आपत्कालीन स्थिती उद्भवल्यास त्वरित क्लिनिकशी संपर्क साधावा.',
+};
+
+export const CLINIC_RX_NOTE_PRESETS = [
+  {
+    id: 'complete_course',
+    labelEn: 'Complete Course & Emergency',
+    labelMr: 'पूर्ण कोर्स व आपत्कालीन सूचना',
+    textEn:
+      'Please complete the full course of prescribed medicines. Bring this prescription & lab reports on your follow-up visit. Contact the clinic immediately in case of any drug allergy or emergency.',
+    textMr:
+      'कृपया नेमून दिलेल्या औषधांचा पूर्ण कोर्स घ्यावा. पुढील भेटीच्या वेळी हे प्रिस्क्रिप्शन व तपासणी अहवाल सोबत आणावेत. कोणत्याही औषधाची अ‍ॅलर्जी किंवा आपत्कालीन स्थिती उद्भवल्यास त्वरित क्लिनिकशी संपर्क साधावा.',
+  },
+  {
+    id: 'validity_disclaimer',
+    labelEn: '15-Day Validity & OPD Notice',
+    labelMr: '१५ दिवस वैधता व बाह्यरुग्ण सूचना',
+    textEn:
+      'This prescription is valid for 15 days from the date of issue. Not valid for medico-legal or insurance certification purposes.',
+    textMr:
+      'हे प्रिस्क्रिप्शन तपासणीच्या तारखेपासून १५ दिवसांसाठी वैध आहे. वैद्यकीय-कायदेशीर (Medico-Legal) किंवा विमा प्रमाणपत्रासाठी ग्राह्य धरले जाणार नाही.',
+  },
+  {
+    id: 'labs_and_review',
+    labelEn: 'Lab Reports & Vitals Review',
+    labelMr: 'तपासणी अहवाल व पाठपुरावा',
+    textEn:
+      'Complete advised investigations prior to your next consultation. Avoid self-medication or altering doses without doctor consultation.',
+    textMr:
+      'पुढील तपासणीपूर्वी सुचविलेल्या रक्त/इतर तपासण्या पूर्ण कराव्यात. डॉक्टरांच्या सल्ल्याशिवाय औषधांची मात्रा बदलू नये किंवा स्व-औषधोपचार करू नये.',
+  },
+];
+
+export interface RxHeaderOverride {
+  clinicName?: string;
+  doctorName?: string;
+  doctorRegNo?: string;
+  address?: string;
+  phone?: string;
+  extraDetails?: string;
+  visitDate?: string;
+  signatureDataUrl?: string;
+  footerNote?: string;
+}
+
+export interface ResolvedRxHeader {
+  clinicName: string;
+  doctorName: string;
+  doctorRegNo: string;
+  address: string;
+  phone: string;
+  extraDetails: string;
+  visitDate: string;
+  signatureDataUrl: string;
+  footerNote: string;
+}
+
+export function resolveRxHeaderConfig(params: {
+  config?: Record<string, unknown> | null;
+  override?: RxHeaderOverride | null;
+  lang?: 'en' | 'mr';
+  fallbackDate?: string;
+}): ResolvedRxHeader {
+  const cfg = params?.config || {};
+  const ov = params?.override || {};
+  const lang = params?.lang === 'mr' ? 'mr' : 'en';
+
+  const defaultClinicName =
+    lang === 'mr'
+      ? String(cfg.clinic_name_mr || cfg.clinic_name_en || '').trim()
+      : String(cfg.clinic_name_en || cfg.clinic_name_mr || '').trim();
+  const defaultDoctorName =
+    lang === 'mr'
+      ? String(cfg.doctor_name_mr || cfg.doctor_name_en || '').trim()
+      : String(cfg.doctor_name_en || cfg.doctor_name_mr || '').trim();
+  const defaultDoctorRegNo = String(cfg.doctor_reg_no || '').trim();
+  const defaultAddress = String(cfg.address || '').trim();
+  const defaultPhone = String(cfg.phone || '').trim();
+  const defaultExtraDetails = String(cfg.rx_header_extra || '').trim();
+  const defaultSignature = sanitizeLogoDataUrl(cfg.signature_data_url);
+  const defaultFooterNote = String(cfg.rx_footer_note || '').trim();
+  const fallbackDate = isValidIsoDate(params?.fallbackDate)
+    ? String(params?.fallbackDate).trim()
+    : getTodayIsoDate();
+
+  const clinicName = ov.clinicName !== undefined ? String(ov.clinicName).trim() : defaultClinicName;
+  const doctorName = ov.doctorName !== undefined ? String(ov.doctorName).trim() : defaultDoctorName;
+  const doctorRegNo = ov.doctorRegNo !== undefined ? String(ov.doctorRegNo).trim() : defaultDoctorRegNo;
+  const address = ov.address !== undefined ? String(ov.address).trim() : defaultAddress;
+  const phone = ov.phone !== undefined ? String(ov.phone).trim() : defaultPhone;
+  const extraDetails = ov.extraDetails !== undefined ? String(ov.extraDetails).trim() : defaultExtraDetails;
+  const signatureDataUrl =
+    ov.signatureDataUrl !== undefined
+      ? sanitizeLogoDataUrl(ov.signatureDataUrl)
+      : defaultSignature;
+  const footerNote =
+    ov.footerNote !== undefined ? String(ov.footerNote).trim() : defaultFooterNote;
+  const rawDate = String(ov.visitDate || '').trim();
+  const visitDate = isValidIsoDate(rawDate) ? rawDate : fallbackDate;
+
+  return {
+    clinicName,
+    doctorName,
+    doctorRegNo,
+    address,
+    phone,
+    extraDetails,
+    visitDate,
+    signatureDataUrl,
+    footerNote,
+  };
+}
+
+export function resolvePrescriptionNoteDisplay(params: {
+  visitNote?: unknown;
+  clinicFooterNote?: unknown;
+  lang?: 'en' | 'mr';
+  useDefaultFallback?: boolean;
+}): {
+  primaryNote: string;
+  clinicDisclaimer: string;
+} {
+  const visitNote = String(params?.visitNote || '').trim();
+  const rawFooter = String(params?.clinicFooterNote || '').trim();
+  const lang = params?.lang === 'mr' ? 'mr' : 'en';
+  const fallbackFooter = params?.useDefaultFallback ? DEFAULT_CLINIC_RX_NOTE[lang] : '';
+  const clinicFooter = rawFooter || fallbackFooter;
+
+  if (visitNote && clinicFooter && visitNote.toLowerCase() !== clinicFooter.toLowerCase()) {
+    return {
+      primaryNote: visitNote,
+      clinicDisclaimer: clinicFooter,
+    };
+  }
+  return {
+    primaryNote: visitNote || clinicFooter,
+    clinicDisclaimer: '',
+  };
+}
+
 export function formatPrescriptionWhatsAppText(params: {
   lang: 'en' | 'mr';
   clinicName: string;
   doctorName: string;
+  doctorRegNo?: string;
+  extraDetails?: string;
   patientName: string;
   visitDate: string;
   diagnosis: string;
   medicines: PrescriptionLine[];
   advice: string;
+  prescriptionNote?: string;
   followupDays: number;
 }): string {
-  const { lang, clinicName, doctorName, patientName, visitDate, diagnosis, medicines, advice, followupDays } =
-    params;
+  const {
+    lang,
+    clinicName,
+    doctorName,
+    doctorRegNo,
+    extraDetails,
+    patientName,
+    visitDate,
+    diagnosis,
+    medicines,
+    advice,
+    prescriptionNote,
+    followupDays,
+  } = params;
+  const cleanReg = String(doctorRegNo || '').trim();
+  const cleanExtra = String(extraDetails || '').trim();
+  const cleanNote = String(prescriptionNote || '').trim();
+  const docDisplay = cleanReg ? `${doctorName} (${cleanReg})` : doctorName;
+
   if (lang === 'mr') {
     const medLines = medicines
       .map(
@@ -352,13 +514,15 @@ export function formatPrescriptionWhatsAppText(params: {
       .join('\n');
     return [
       `*${clinicName}*`,
-      `डॉक्टर: ${doctorName}`,
+      `डॉक्टर: ${docDisplay}`,
+      cleanExtra ? cleanExtra : '',
       `रुग्ण: ${patientName} | तारीख: ${visitDate}`,
       `निदान: ${diagnosis || '-'}`,
       ``,
       `*औषधे:*`,
       medLines || '-',
       advice ? `\nसल्ला: ${advice}` : '',
+      cleanNote ? `\nसूचना: ${cleanNote}` : '',
       followupDays > 0 ? `\nपुढील तपासणी: ${followupDays} दिवसांनी` : '',
     ]
       .filter(Boolean)
@@ -373,13 +537,15 @@ export function formatPrescriptionWhatsAppText(params: {
     .join('\n');
   return [
     `*${clinicName}*`,
-    `Doctor: ${doctorName}`,
+    `Doctor: ${docDisplay}`,
+    cleanExtra ? cleanExtra : '',
     `Patient: ${patientName} | Date: ${visitDate}`,
     `Diagnosis: ${diagnosis || '-'}`,
     ``,
     `*Medicines:*`,
     medLines || '-',
     advice ? `\nAdvice: ${advice}` : '',
+    cleanNote ? `\nNote: ${cleanNote}` : '',
     followupDays > 0 ? `\nFollow-up after: ${followupDays} days` : '',
   ]
     .filter(Boolean)
@@ -916,3 +1082,174 @@ export function getNextSearchHighlightIndex(
   }
   return (currentIndex - 1 + totalCount) % totalCount;
 }
+
+export type RxInventoryStockStatus = 'out_of_stock' | 'expired' | 'expiring_soon' | 'low_stock' | 'ok';
+
+export interface RxInventorySuggestion {
+  medicine: MedicineItem;
+  name: string;
+  strength: string;
+  suggestedDosage: string;
+  suggestedTiming: 'after_food' | 'before_food' | 'with_food' | 'at_night' | string;
+  suggestedDurationDays: number;
+  stockQty: number;
+  minStock: number;
+  stockStatus: RxInventoryStockStatus;
+  batchNo: string;
+  expiryDate: string;
+  mrp: number;
+}
+
+const CLINICAL_DOSAGE_RULES: Array<{
+  pattern: RegExp;
+  dosage: string;
+  timing: 'after_food' | 'before_food' | 'with_food' | 'at_night';
+  durationDays: number;
+}> = [
+  { pattern: /\b(azithromycin|azithral|azee)\b/i, dosage: '1-0-0', timing: 'after_food', durationDays: 3 },
+  { pattern: /\b(pantoprazole|pan-?d|omeprazole|rabeprazole|esomeprazole|domperidone)\b/i, dosage: '1-0-0', timing: 'before_food', durationDays: 5 },
+  { pattern: /\b(cetirizine|levocetirizine|montelukast|loratadine|fexofenadine)\b/i, dosage: '0-0-1', timing: 'at_night', durationDays: 5 },
+  { pattern: /\b(amoxicillin|amoxiclav|clav|augmentin|cefixime|ciprofloxacin|ofloxacin)\b/i, dosage: '1-0-1', timing: 'after_food', durationDays: 5 },
+  { pattern: /\b(paracetamol|dolo|crocin|calpol|ibuprofen|aceclofenac|diclofenac|combiflam)\b/i, dosage: '1-0-1', timing: 'after_food', durationDays: 3 },
+  { pattern: /\b(ors|electrolyte|electral|sachet)\b/i, dosage: '1-1-1', timing: 'with_food', durationDays: 3 },
+  { pattern: /\b(metformin|glimepiride|amlodipine|telmisartan|atorvastatin|rosuvastatin)\b/i, dosage: '1-0-0', timing: 'after_food', durationDays: 30 },
+  { pattern: /\b(vitamin|multivitamin|b-?complex|calcium|iron|folic|zinc)\b/i, dosage: '0-1-0', timing: 'after_food', durationDays: 15 },
+];
+
+export function extractMedicineStrength(name: unknown): string {
+  const str = String(name || '').trim();
+  if (!str) return '';
+  const unitMatch = str.match(/\b(\d+(?:\.\d+)?\s*(?:mg|mcg|g|gm|ml|iu|%)(?:\s*\/\s*\d+(?:\.\d+)?\s*(?:mg|mcg|ml))?)\b/i);
+  if (unitMatch) {
+    return unitMatch[1].replace(/\s+/g, '');
+  }
+  const trailingNum = str.match(/\b(\d{2,4})\b$/);
+  return trailingNum ? trailingNum[1] : '';
+}
+
+export function suggestDefaultRegimen(
+  medicineName: unknown,
+  templates: RxTemplateRecord[] = []
+): {
+  dosage: string;
+  timing: 'after_food' | 'before_food' | 'with_food' | 'at_night' | string;
+  durationDays: number;
+} {
+  const cleanName = String(medicineName || '').trim();
+  const normalized = cleanName.toLowerCase();
+
+  if (normalized && Array.isArray(templates)) {
+    for (const tpl of templates) {
+      const meds = parseMedicinesJson(
+        Array.isArray(tpl?.medicines) && tpl.medicines.length > 0 ? tpl.medicines : tpl?.medicines_json
+      );
+      const exact = meds.find((m) => m.medicine_name.toLowerCase() === normalized);
+      if (exact) {
+        return {
+          dosage: exact.dosage,
+          timing: exact.timing,
+          durationDays: exact.duration_days,
+        };
+      }
+    }
+  }
+
+  for (const rule of CLINICAL_DOSAGE_RULES) {
+    if (rule.pattern.test(cleanName)) {
+      return {
+        dosage: rule.dosage,
+        timing: rule.timing,
+        durationDays: rule.durationDays,
+      };
+    }
+  }
+
+  return {
+    dosage: '1-0-1',
+    timing: 'after_food',
+    durationDays: 5,
+  };
+}
+
+export function searchPharmacyInventoryForRx(params: {
+  query?: string | null;
+  inventory?: MedicineItem[];
+  templates?: RxTemplateRecord[];
+  referenceDate?: string;
+  limit?: number;
+}): RxInventorySuggestion[] {
+  const query = String(params?.query || '').trim().toLowerCase();
+  const inventory = Array.isArray(params?.inventory) ? params.inventory : [];
+  const templates = Array.isArray(params?.templates) ? params.templates : [];
+  const referenceDate = params?.referenceDate || getTodayIsoDate();
+  const limit = Math.max(1, Number(params?.limit) || 8);
+
+  const enriched = inventory.map((med, idx) => {
+    const stockQty = Math.max(0, Number(med.stock_qty) || 0);
+    const minStock = Math.max(1, Number(med.min_stock ?? 15));
+    const baseStatus = classifyStockItem(med, referenceDate);
+    const stockStatus: RxInventoryStockStatus = stockQty <= 0 ? 'out_of_stock' : baseStatus;
+    const strength = extractMedicineStrength(med.name);
+    const regimen = suggestDefaultRegimen(med.name, templates);
+    const nameLower = String(med.name || '').toLowerCase();
+    const batchLower = String(med.batch_no || '').toLowerCase();
+    const supplierLower = String(med.supplier || '').toLowerCase();
+    const dosageLower = regimen.dosage.toLowerCase();
+
+    let matchScore = 1;
+    if (query) {
+      matchScore = scoreMatch(
+        [
+          { value: nameLower, weight: 40 },
+          { value: strength.toLowerCase(), weight: 25 },
+          { value: dosageLower, weight: 20 },
+          { value: batchLower, weight: 15 },
+          { value: supplierLower, weight: 10 },
+        ],
+        query
+      );
+    }
+
+    const availabilityRank =
+      stockStatus === 'out_of_stock'
+        ? 0
+        : stockStatus === 'expired'
+        ? 1
+        : stockStatus === 'low_stock' || stockStatus === 'expiring_soon'
+        ? 2
+        : 3;
+
+    return {
+      suggestion: {
+        medicine: med,
+        name: String(med.name || ''),
+        strength,
+        suggestedDosage: regimen.dosage,
+        suggestedTiming: regimen.timing,
+        suggestedDurationDays: regimen.durationDays,
+        stockQty,
+        minStock,
+        stockStatus,
+        batchNo: String(med.batch_no || ''),
+        expiryDate: String(med.expiry_date || ''),
+        mrp: Number(med.mrp) || 0,
+      } satisfies RxInventorySuggestion,
+      matchScore,
+      availabilityRank,
+      idx,
+    };
+  });
+
+  const filtered = query ? enriched.filter((e) => e.matchScore > 0) : enriched;
+  filtered.sort((a, b) => {
+    if (b.matchScore !== a.matchScore) return b.matchScore - a.matchScore;
+    if (b.availabilityRank !== a.availabilityRank) return b.availabilityRank - a.availabilityRank;
+    if (b.suggestion.stockQty !== a.suggestion.stockQty) {
+      return b.suggestion.stockQty - a.suggestion.stockQty;
+    }
+    return a.idx - b.idx;
+  });
+
+  return filtered.slice(0, limit).map((e) => e.suggestion);
+}
+

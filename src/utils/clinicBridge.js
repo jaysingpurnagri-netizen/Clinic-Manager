@@ -236,11 +236,15 @@ function seedBrowserDatabase() {
       clinic_name_mr TEXT NOT NULL,
       doctor_name_en TEXT NOT NULL,
       doctor_name_mr TEXT NOT NULL,
+      doctor_reg_no TEXT DEFAULT '',
+      rx_header_extra TEXT DEFAULT '',
+      rx_footer_note TEXT DEFAULT '',
       phone TEXT DEFAULT '',
       address TEXT DEFAULT '',
       consult_fee REAL DEFAULT 300,
       avg_consult_mins INTEGER DEFAULT 10,
       logo_data_url TEXT DEFAULT '',
+      signature_data_url TEXT DEFAULT '',
       installation_code TEXT DEFAULT '',
       is_setup_complete INTEGER DEFAULT 1
     );
@@ -284,6 +288,7 @@ function seedBrowserDatabase() {
       diagnosis TEXT DEFAULT '',
       medicines_json TEXT DEFAULT '[]',
       advice TEXT DEFAULT '',
+      rx_note TEXT DEFAULT '',
       followup_days INTEGER DEFAULT 0,
       followup_date TEXT DEFAULT '',
       followup_reminded INTEGER DEFAULT 0,
@@ -330,6 +335,22 @@ function seedBrowserDatabase() {
   const cfgCols = queryAll('PRAGMA table_info(clinic_config)').map((c) => c.name);
   if (!cfgCols.includes('installation_code')) {
     dbInstance.run("ALTER TABLE clinic_config ADD COLUMN installation_code TEXT DEFAULT ''");
+  }
+  if (!cfgCols.includes('doctor_reg_no')) {
+    dbInstance.run("ALTER TABLE clinic_config ADD COLUMN doctor_reg_no TEXT DEFAULT ''");
+  }
+  if (!cfgCols.includes('rx_header_extra')) {
+    dbInstance.run("ALTER TABLE clinic_config ADD COLUMN rx_header_extra TEXT DEFAULT ''");
+  }
+  if (!cfgCols.includes('signature_data_url')) {
+    dbInstance.run("ALTER TABLE clinic_config ADD COLUMN signature_data_url TEXT DEFAULT ''");
+  }
+  if (!cfgCols.includes('rx_footer_note')) {
+    dbInstance.run("ALTER TABLE clinic_config ADD COLUMN rx_footer_note TEXT DEFAULT ''");
+  }
+  const rxCols = queryAll('PRAGMA table_info(prescriptions)').map((c) => c.name);
+  if (rxCols.length > 0 && !rxCols.includes('rx_note')) {
+    dbInstance.run("ALTER TABLE prescriptions ADD COLUMN rx_note TEXT DEFAULT ''");
   }
 
   const cfg = queryOne('SELECT * FROM clinic_config WHERE id = 1');
@@ -506,7 +527,7 @@ function getBrowserEnrichedVisits(patientId) {
        q.id AS queue_id,
        q.patient_id,
        q.token_number,
-       q.visit_date,
+       COALESCE(NULLIF(rx.visit_date, ''), q.visit_date) AS visit_date,
        q.complaint AS symptoms,
        q.status AS visit_status,
        rx.id AS prescription_id,
@@ -518,6 +539,7 @@ function getBrowserEnrichedVisits(patientId) {
        rx.diagnosis,
        rx.medicines_json,
        rx.advice,
+       rx.rx_note,
        rx.followup_days,
        rx.medicine_charges
      FROM queue_tokens q
@@ -543,6 +565,7 @@ function getBrowserEnrichedVisits(patientId) {
        diagnosis,
        medicines_json,
        advice,
+       rx_note,
        followup_days,
        medicine_charges
      FROM prescriptions
@@ -587,6 +610,8 @@ function queryConfig() {
   const cfg = queryOne('SELECT * FROM clinic_config WHERE id = 1');
   return {
     ...cfg,
+    logo_data_url: sanitizeLogoDataUrl(cfg?.logo_data_url),
+    signature_data_url: sanitizeLogoDataUrl(cfg?.signature_data_url),
     data_dir: 'Browser Offline SQLite (localStorage)',
     db_path: 'clinic.db (WebAssembly SQLite)',
   };
@@ -654,6 +679,9 @@ const browserClinicAPI = {
     if (payload?.logo_data_url && !isValidLogoDataUrl(payload.logo_data_url)) {
       return { ok: false, error: 'INVALID_LOGO' };
     }
+    if (payload?.signature_data_url && !isValidLogoDataUrl(payload.signature_data_url)) {
+      return { ok: false, error: 'INVALID_SIGNATURE' };
+    }
     const currentCfg = queryOne('SELECT installation_code FROM clinic_config WHERE id = 1');
     const keepInstallCode = isValidInstallationCode(currentCfg?.installation_code)
       ? normalizeInstallationCode(currentCfg.installation_code)
@@ -661,7 +689,8 @@ const browserClinicAPI = {
     execSql(
       `UPDATE clinic_config SET
         clinic_name_en = ?, clinic_name_mr = ?, doctor_name_en = ?, doctor_name_mr = ?,
-        phone = ?, address = ?, consult_fee = ?, avg_consult_mins = ?, logo_data_url = ?,
+        doctor_reg_no = ?, rx_header_extra = ?, rx_footer_note = ?,
+        phone = ?, address = ?, consult_fee = ?, avg_consult_mins = ?, logo_data_url = ?, signature_data_url = ?,
         installation_code = ?, is_setup_complete = ?
       WHERE id = 1`,
       [
@@ -669,11 +698,15 @@ const browserClinicAPI = {
         String(payload?.clinic_name_mr || '').trim().slice(0, 140),
         String(payload?.doctor_name_en || '').trim().slice(0, 140),
         String(payload?.doctor_name_mr || '').trim().slice(0, 140),
+        String(payload?.doctor_reg_no || '').trim().slice(0, 80),
+        String(payload?.rx_header_extra || '').trim().slice(0, 300),
+        String(payload?.rx_footer_note || '').trim().slice(0, 500),
         String(payload?.phone || '').trim().slice(0, 24),
         String(payload?.address || '').trim().slice(0, 240),
         Math.max(0, Number(payload?.consult_fee) || 300),
         Math.max(1, Math.min(120, Number(payload?.avg_consult_mins) || 10)),
         sanitizeLogoDataUrl(payload?.logo_data_url || ''),
+        sanitizeLogoDataUrl(payload?.signature_data_url || ''),
         keepInstallCode,
         payload?.is_setup_complete ? 1 : 0,
       ]
@@ -940,11 +973,14 @@ const browserClinicAPI = {
     if (!patientId) {
       return { ok: false, error: 'INVALID_PAYLOAD' };
     }
-    const visitDate = getTodayIsoDate();
+    const today = getTodayIsoDate();
+    const visitDate = /^\d{4}-\d{2}-\d{2}$/.test(String(payload.visit_date || '').trim())
+      ? String(payload.visit_date).trim()
+      : today;
     const followupDays = Math.max(0, Number(payload.followup_days) || 0);
     let followupDate = '';
     if (followupDays > 0) {
-      const dt = new Date();
+      const dt = new Date(`${visitDate}T00:00:00`);
       dt.setDate(dt.getDate() + followupDays);
       followupDate = getTodayIsoDate(dt);
     }
@@ -966,10 +1002,11 @@ const browserClinicAPI = {
     let rxId;
     if (existingRx) {
       execSql(
-        `UPDATE prescriptions SET bp = ?, pulse = ?, temp = ?, weight = ?, spo2 = ?, diagnosis = ?,
-         medicines_json = ?, advice = ?, followup_days = ?, followup_date = ?, medicine_charges = ?
+        `UPDATE prescriptions SET visit_date = ?, bp = ?, pulse = ?, temp = ?, weight = ?, spo2 = ?, diagnosis = ?,
+         medicines_json = ?, advice = ?, rx_note = ?, followup_days = ?, followup_date = ?, medicine_charges = ?
          WHERE id = ?`,
         [
+          visitDate,
           String(payload.bp || ''),
           String(payload.pulse || ''),
           String(payload.temp || ''),
@@ -978,6 +1015,7 @@ const browserClinicAPI = {
           String(payload.diagnosis || ''),
           JSON.stringify(meds),
           String(payload.advice || ''),
+          String(payload.rx_note || '').trim().slice(0, 600),
           followupDays,
           followupDate,
           roundedMedCharges,
@@ -989,8 +1027,8 @@ const browserClinicAPI = {
       execSql(
         `INSERT INTO prescriptions (
           queue_id, patient_id, visit_date, bp, pulse, temp, weight, spo2,
-          diagnosis, medicines_json, advice, followup_days, followup_date, medicine_charges
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          diagnosis, medicines_json, advice, rx_note, followup_days, followup_date, medicine_charges
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           queueId,
           patientId,
@@ -1003,6 +1041,7 @@ const browserClinicAPI = {
           String(payload.diagnosis || ''),
           JSON.stringify(meds),
           String(payload.advice || ''),
+          String(payload.rx_note || '').trim().slice(0, 600),
           followupDays,
           followupDate,
           roundedMedCharges,

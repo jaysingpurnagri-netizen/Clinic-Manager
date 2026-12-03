@@ -8,8 +8,10 @@ import initSqlJs from 'sql.js';
 
 const require = createRequire(import.meta.url);
 const {
+  applyOwnerPinReset,
   attachClinicSyncServer,
   ensureInstallationCode,
+  ensureRxHeaderColumns,
   generateInstallationCode,
   getTodayIsoDate,
   hashPin,
@@ -67,11 +69,15 @@ function initSchemaAndSeed() {
       clinic_name_mr TEXT NOT NULL,
       doctor_name_en TEXT NOT NULL,
       doctor_name_mr TEXT NOT NULL,
+      doctor_reg_no TEXT DEFAULT '',
+      rx_header_extra TEXT DEFAULT '',
+      rx_footer_note TEXT DEFAULT '',
       phone TEXT DEFAULT '',
       address TEXT DEFAULT '',
       consult_fee REAL DEFAULT 300,
       avg_consult_mins INTEGER DEFAULT 10,
       logo_data_url TEXT DEFAULT '',
+      signature_data_url TEXT DEFAULT '',
       installation_code TEXT DEFAULT '',
       is_setup_complete INTEGER DEFAULT 0
     );
@@ -120,6 +126,7 @@ function initSchemaAndSeed() {
       diagnosis TEXT DEFAULT '',
       medicines_json TEXT DEFAULT '[]',
       advice TEXT DEFAULT '',
+      rx_note TEXT DEFAULT '',
       followup_days INTEGER DEFAULT 0,
       followup_date TEXT DEFAULT '',
       followup_reminded INTEGER DEFAULT 0,
@@ -170,6 +177,7 @@ function initSchemaAndSeed() {
   if (!cfgCols.includes('installation_code')) {
     db.run("ALTER TABLE clinic_config ADD COLUMN installation_code TEXT DEFAULT ''");
   }
+  ensureRxHeaderColumns(queryAll, execSql);
 
   const preferredCode = normalizeInstallationCode(process.env.CLINIC_INSTALL_CODE || '');
   const initialInstallCode = isValidInstallationCode(preferredCode) ? preferredCode : generateInstallationCode();
@@ -279,6 +287,28 @@ async function startServer() {
     db = new SQLRef.Database();
   }
   initSchemaAndSeed();
+
+  const resetOwnerPinEnv = String(process.env.RESET_OWNER_PIN || '').trim();
+  if (resetOwnerPinEnv) {
+    if (/^\d{4,6}$/.test(resetOwnerPinEnv)) {
+      if (fs.existsSync(DB_PATH)) {
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        fs.copyFileSync(DB_PATH, path.join(DATA_DIR, `clinic-pre-pin-reset-${stamp}.db.bak`));
+      }
+      const resetResult = applyOwnerPinReset(queryAll, queryOne, execSql, resetOwnerPinEnv);
+      logSecurityEvent('OWNER_PIN_RESET_VIA_ENV', {
+        ok: resetResult.ok,
+        action: resetResult.ok ? resetResult.action : resetResult.error,
+      });
+      if (resetResult.ok) {
+        console.log('[Clinic Manager] Owner PIN updated via RESET_OWNER_PIN without deleting clinic data.');
+      } else {
+        console.warn('[Clinic Manager] RESET_OWNER_PIN skipped:', resetResult.error);
+      }
+    } else {
+      console.warn('[Clinic Manager] RESET_OWNER_PIN ignored: PIN must be 4-6 numeric digits.');
+    }
+  }
 
   const app = express();
   app.disable('x-powered-by');

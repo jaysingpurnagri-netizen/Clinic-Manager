@@ -5,9 +5,11 @@ const http = require('http');
 const express = require('express');
 const initSqlJs = require('sql.js');
 const {
+  applyOwnerPinReset,
   attachClinicSyncServer,
   buildCsvWithBom: sharedBuildCsvWithBom,
   ensureInstallationCode,
+  ensureRxHeaderColumns,
   generateInstallationCode,
   getLanUrls,
   hashPin,
@@ -119,11 +121,15 @@ function initSchemaAndSeed() {
       clinic_name_mr TEXT NOT NULL,
       doctor_name_en TEXT NOT NULL,
       doctor_name_mr TEXT NOT NULL,
+      doctor_reg_no TEXT DEFAULT '',
+      rx_header_extra TEXT DEFAULT '',
+      rx_footer_note TEXT DEFAULT '',
       phone TEXT DEFAULT '',
       address TEXT DEFAULT '',
       consult_fee REAL DEFAULT 300,
       avg_consult_mins INTEGER DEFAULT 10,
       logo_data_url TEXT DEFAULT '',
+      signature_data_url TEXT DEFAULT '',
       installation_code TEXT DEFAULT '',
       is_setup_complete INTEGER DEFAULT 0
     );
@@ -172,6 +178,7 @@ function initSchemaAndSeed() {
       diagnosis TEXT DEFAULT '',
       medicines_json TEXT DEFAULT '[]',
       advice TEXT DEFAULT '',
+      rx_note TEXT DEFAULT '',
       followup_days INTEGER DEFAULT 0,
       followup_date TEXT DEFAULT '',
       followup_reminded INTEGER DEFAULT 0,
@@ -224,6 +231,7 @@ function initSchemaAndSeed() {
   if (!cfgCols.includes('installation_code')) {
     db.run("ALTER TABLE clinic_config ADD COLUMN installation_code TEXT DEFAULT ''");
   }
+  ensureRxHeaderColumns(queryAll, execSql);
 
   let developerCopyCode = normalizeInstallationCode(process.env.CLINIC_INSTALL_CODE || '');
   if (!isValidInstallationCode(developerCopyCode)) {
@@ -345,7 +353,7 @@ function getEnrichedPatientVisits(patientId) {
        q.id AS queue_id,
        q.patient_id,
        q.token_number,
-       q.visit_date,
+       COALESCE(NULLIF(rx.visit_date, ''), q.visit_date) AS visit_date,
        q.complaint AS symptoms,
        q.status AS visit_status,
        rx.id AS prescription_id,
@@ -357,6 +365,7 @@ function getEnrichedPatientVisits(patientId) {
        rx.diagnosis,
        rx.medicines_json,
        rx.advice,
+       rx.rx_note,
        rx.followup_days,
        rx.medicine_charges
      FROM queue_tokens q
@@ -382,6 +391,7 @@ function getEnrichedPatientVisits(patientId) {
        diagnosis,
        medicines_json,
        advice,
+       rx_note,
        followup_days,
        medicine_charges
      FROM prescriptions
@@ -465,7 +475,13 @@ async function initDatabase() {
 function registerIpcHandlers() {
   ipcMain.handle('clinic:getConfig', () => {
     const cfg = queryOne('SELECT * FROM clinic_config WHERE id = 1');
-    return { ...cfg, data_dir: DATA_DIR, db_path: DB_PATH };
+    return {
+      ...cfg,
+      logo_data_url: sanitizeLogoDataUrl(cfg?.logo_data_url),
+      signature_data_url: sanitizeLogoDataUrl(cfg?.signature_data_url),
+      data_dir: DATA_DIR,
+      db_path: DB_PATH,
+    };
   });
 
   ipcMain.handle('clinic:saveConfig', (_event, payload) => {
@@ -478,18 +494,26 @@ function registerIpcHandlers() {
     if (!isValidLogoDataUrl(p.logo_data_url)) {
       return { ok: false, error: 'INVALID_LOGO' };
     }
+    if (!isValidLogoDataUrl(p.signature_data_url)) {
+      return { ok: false, error: 'INVALID_SIGNATURE' };
+    }
     const existingCode = ensureInstallationCode(queryAll, queryOne, execSql);
+    ensureRxHeaderColumns(queryAll, execSql);
     execSql(
       `UPDATE clinic_config SET
         clinic_name_en = ?,
         clinic_name_mr = ?,
         doctor_name_en = ?,
         doctor_name_mr = ?,
+        doctor_reg_no = ?,
+        rx_header_extra = ?,
+        rx_footer_note = ?,
         phone = ?,
         address = ?,
         consult_fee = ?,
         avg_consult_mins = ?,
         logo_data_url = ?,
+        signature_data_url = ?,
         installation_code = ?,
         is_setup_complete = ?
       WHERE id = 1`,
@@ -498,11 +522,15 @@ function registerIpcHandlers() {
         String(p.clinic_name_mr || '').trim().slice(0, 120),
         doctorNameEn,
         String(p.doctor_name_mr || '').trim().slice(0, 120),
+        String(p.doctor_reg_no || '').trim().slice(0, 80),
+        String(p.rx_header_extra || '').trim().slice(0, 300),
+        String(p.rx_footer_note || '').trim().slice(0, 500),
         String(p.phone || '').trim().slice(0, 30),
         String(p.address || '').trim().slice(0, 250),
         Math.max(0, Math.min(100000, Number(p.consult_fee) || 300)),
         Math.max(1, Math.min(120, Number(p.avg_consult_mins) || 10)),
         sanitizeLogoDataUrl(p.logo_data_url),
+        sanitizeLogoDataUrl(p.signature_data_url),
         existingCode || generateInstallationCode(),
         p.is_setup_complete ? 1 : 0,
       ]
@@ -788,11 +816,12 @@ function registerIpcHandlers() {
     if (!patientId) {
       return { ok: false, error: 'INVALID_PAYLOAD' };
     }
-    const visitDate = getTodayIsoDate();
+    const today = getTodayIsoDate();
+    const visitDate = isValidIsoDate(payload.visit_date) ? String(payload.visit_date).trim() : today;
     const followupDays = Math.max(0, Number(payload.followup_days) || 0);
     let followupDate = '';
     if (followupDays > 0) {
-      const dt = new Date();
+      const dt = new Date(`${visitDate}T00:00:00`);
       dt.setDate(dt.getDate() + followupDays);
       followupDate = formatLocalIsoDate(dt);
     }
@@ -817,10 +846,11 @@ function registerIpcHandlers() {
     let rxId;
     if (existingRx) {
       execSql(
-        `UPDATE prescriptions SET bp = ?, pulse = ?, temp = ?, weight = ?, spo2 = ?, diagnosis = ?,
-         medicines_json = ?, advice = ?, followup_days = ?, followup_date = ?, medicine_charges = ?
+        `UPDATE prescriptions SET visit_date = ?, bp = ?, pulse = ?, temp = ?, weight = ?, spo2 = ?, diagnosis = ?,
+         medicines_json = ?, advice = ?, rx_note = ?, followup_days = ?, followup_date = ?, medicine_charges = ?
          WHERE id = ?`,
         [
+          visitDate,
           String(payload.bp || ''),
           String(payload.pulse || ''),
           String(payload.temp || ''),
@@ -829,6 +859,7 @@ function registerIpcHandlers() {
           String(payload.diagnosis || ''),
           JSON.stringify(meds),
           String(payload.advice || ''),
+          String(payload.rx_note || '').trim().slice(0, 600),
           followupDays,
           followupDate,
           roundedMedCharges,
@@ -840,8 +871,8 @@ function registerIpcHandlers() {
       execSql(
         `INSERT INTO prescriptions (
           queue_id, patient_id, visit_date, bp, pulse, temp, weight, spo2,
-          diagnosis, medicines_json, advice, followup_days, followup_date, medicine_charges
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          diagnosis, medicines_json, advice, rx_note, followup_days, followup_date, medicine_charges
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           queueId,
           patientId,
@@ -854,6 +885,7 @@ function registerIpcHandlers() {
           String(payload.diagnosis || ''),
           JSON.stringify(meds),
           String(payload.advice || ''),
+          String(payload.rx_note || '').trim().slice(0, 600),
           followupDays,
           followupDate,
           roundedMedCharges,
@@ -870,7 +902,7 @@ function registerIpcHandlers() {
     }
 
     const lastRx = queryOne('SELECT * FROM prescriptions WHERE id = ?', [rxId]);
-    const queueState = getQueueState(visitDate);
+    const queueState = getQueueState(today);
     broadcastEvent('clinic:queueUpdated', queueState);
     return { ok: true, rxId, prescription: lastRx, medicineCharges: roundedMedCharges, queueState };
   });
@@ -1238,9 +1270,12 @@ function registerIpcHandlers() {
       }
       db = candidate;
       migrateStaffPins(queryAll, execSql);
+      ensureInstallationCode(queryAll, queryOne, execSql);
+      ensureRxHeaderColumns(queryAll, execSql);
       ensureRxTemplatesTable();
       saveDbToDisk();
       broadcastEvent('clinic:queueUpdated', getQueueState());
+      broadcastEvent('clinic:configUpdated', { ...queryOne('SELECT * FROM clinic_config WHERE id = 1'), data_dir: DATA_DIR, db_path: DB_PATH });
       return { ok: true, filePath: res.filePaths[0] };
     } catch {
       return { ok: false, error: 'INVALID_DB' };
@@ -1489,8 +1524,49 @@ app.on('web-contents-created', (_event, contents) => {
   });
 });
 
+function handleCliOwnerPinReset() {
+  const idx = process.argv.findIndex((a) => a === '--reset-owner-pin' || a.startsWith('--reset-owner-pin='));
+  if (idx === -1) return;
+  const flag = process.argv[idx];
+  const rawPin = flag.includes('=')
+    ? flag.slice('--reset-owner-pin='.length)
+    : process.argv[idx + 1] || '';
+  const newPin = String(rawPin).trim();
+  if (!/^\d{4,6}$/.test(newPin)) {
+    dialog.showMessageBoxSync({
+      type: 'error',
+      title: 'Clinic Manager — Owner PIN Reset',
+      message: 'Invalid PIN format. Provide a 4 to 6 digit numeric PIN (example: --reset-owner-pin=5678).',
+    });
+    return;
+  }
+  if (fs.existsSync(DB_PATH)) {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    fs.copyFileSync(DB_PATH, path.join(BACKUP_DIR, `pre-pin-reset-${stamp}.db.bak`));
+  }
+  const res = applyOwnerPinReset(queryAll, queryOne, execSql, newPin);
+  if (res.ok) {
+    dialog.showMessageBoxSync({
+      type: 'info',
+      title: 'Clinic Manager — Owner PIN Reset Complete',
+      message: 'Owner / Admin PIN updated cleanly without deleting any patients, prescriptions, inventory, or bills.',
+      detail: `Database: ${DB_PATH}\nYou can now sign in with the new Owner PIN.`,
+    });
+  } else {
+    dialog.showMessageBoxSync({
+      type: 'error',
+      title: 'Clinic Manager — Owner PIN Reset Failed',
+      message:
+        res.error === 'DUPLICATE_PIN'
+          ? 'This PIN is already assigned to another staff role. Choose a different 4-6 digit PIN.'
+          : `Could not reset Owner PIN (${res.error || 'UNKNOWN_ERROR'}).`,
+    });
+  }
+}
+
 app.whenReady().then(async () => {
   await initDatabase();
+  handleCliOwnerPinReset();
   registerIpcHandlers();
   startElectronLanServer();
   createMainWindow();

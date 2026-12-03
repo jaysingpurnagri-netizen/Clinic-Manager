@@ -111,6 +111,51 @@ function ensureInstallationCode(queryAll, queryOne, execSql, preferredCode = '')
   return candidate;
 }
 
+function ensureRxHeaderColumns(queryAll, execSql) {
+  const cols = queryAll('PRAGMA table_info(clinic_config)').map((c) => c.name);
+  if (!cols.includes('doctor_reg_no')) {
+    execSql("ALTER TABLE clinic_config ADD COLUMN doctor_reg_no TEXT DEFAULT ''");
+  }
+  if (!cols.includes('rx_header_extra')) {
+    execSql("ALTER TABLE clinic_config ADD COLUMN rx_header_extra TEXT DEFAULT ''");
+  }
+  if (!cols.includes('signature_data_url')) {
+    execSql("ALTER TABLE clinic_config ADD COLUMN signature_data_url TEXT DEFAULT ''");
+  }
+  if (!cols.includes('rx_footer_note')) {
+    execSql("ALTER TABLE clinic_config ADD COLUMN rx_footer_note TEXT DEFAULT ''");
+  }
+  const rxCols = queryAll('PRAGMA table_info(prescriptions)').map((c) => c.name);
+  if (rxCols.length > 0 && !rxCols.includes('rx_note')) {
+    execSql("ALTER TABLE prescriptions ADD COLUMN rx_note TEXT DEFAULT ''");
+  }
+}
+
+function applyOwnerPinReset(queryAll, queryOne, execSql, newPin) {
+  const cleanPin = String(newPin || '').trim();
+  if (!/^\d{4,6}$/.test(cleanPin)) {
+    return { ok: false, error: 'INVALID_PIN_FORMAT' };
+  }
+  const nonOwners = queryAll("SELECT id, name, role, pin FROM staff WHERE role != 'OWNER'");
+  if (nonOwners.some((row) => verifyPin(cleanPin, row.pin))) {
+    return { ok: false, error: 'DUPLICATE_PIN' };
+  }
+  const hashed = hashPin(cleanPin);
+  const owner = queryOne("SELECT id, name, role FROM staff WHERE role = 'OWNER' ORDER BY id ASC LIMIT 1");
+  if (owner) {
+    execSql('UPDATE staff SET pin = ? WHERE id = ?', [hashed, owner.id]);
+    return { ok: true, action: 'updated', ownerId: owner.id, ownerName: owner.name };
+  }
+  execSql("INSERT INTO staff (name, role, pin) VALUES ('Clinic Owner', 'OWNER', ?)", [hashed]);
+  const inserted = queryOne("SELECT id, name, role FROM staff WHERE role = 'OWNER' ORDER BY id DESC LIMIT 1");
+  return {
+    ok: true,
+    action: 'inserted',
+    ownerId: inserted ? inserted.id : null,
+    ownerName: inserted ? inserted.name : 'Clinic Owner',
+  };
+}
+
 function escapeCsvCell(value) {
   const isNum = typeof value === 'number';
   let str = value === null || value === undefined ? '' : String(value);
@@ -320,6 +365,7 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
 
   migrateStaffPins(queryAll, execSql);
   ensureInstallationCode(queryAll, queryOne, execSql, process.env.CLINIC_INSTALL_CODE || '');
+  ensureRxHeaderColumns(queryAll, execSql);
 
   const revokedTokens = new Map(); // jti -> exp
   const loginFailures = new Map(); // ip -> { count, resetAt, lockedUntil }
@@ -522,6 +568,7 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     const safeCfg = {
       ...cfg,
       logo_data_url: sanitizeLogoDataUrl(cfg.logo_data_url),
+      signature_data_url: sanitizeLogoDataUrl(cfg.signature_data_url),
     };
     if (!includePrivate) return safeCfg;
     const info = getDataInfo ? getDataInfo() : {};
@@ -712,7 +759,7 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
          q.id AS queue_id,
          q.patient_id,
          q.token_number,
-         q.visit_date,
+         COALESCE(NULLIF(rx.visit_date, ''), q.visit_date) AS visit_date,
          q.complaint AS symptoms,
          q.status AS visit_status,
          rx.id AS prescription_id,
@@ -724,6 +771,7 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
          rx.diagnosis,
          rx.medicines_json,
          rx.advice,
+         rx.rx_note,
          rx.followup_days,
          rx.medicine_charges
        FROM queue_tokens q
@@ -749,6 +797,7 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
          diagnosis,
          medicines_json,
          advice,
+         rx_note,
          followup_days,
          medicine_charges
        FROM prescriptions
@@ -926,11 +975,16 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     if (!isValidLogoDataUrl(p.logo_data_url)) {
       return res.status(400).json({ ok: false, error: 'INVALID_LOGO' });
     }
+    if (!isValidLogoDataUrl(p.signature_data_url)) {
+      return res.status(400).json({ ok: false, error: 'INVALID_SIGNATURE' });
+    }
     const existingCode = ensureInstallationCode(queryAll, queryOne, execSql, process.env.CLINIC_INSTALL_CODE || '');
+    ensureRxHeaderColumns(queryAll, execSql);
     execSql(
       `UPDATE clinic_config SET
         clinic_name_en = ?, clinic_name_mr = ?, doctor_name_en = ?, doctor_name_mr = ?,
-        phone = ?, address = ?, consult_fee = ?, avg_consult_mins = ?, logo_data_url = ?,
+        doctor_reg_no = ?, rx_header_extra = ?, rx_footer_note = ?,
+        phone = ?, address = ?, consult_fee = ?, avg_consult_mins = ?, logo_data_url = ?, signature_data_url = ?,
         installation_code = ?, is_setup_complete = ?
       WHERE id = 1`,
       [
@@ -938,11 +992,15 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
         String(p.clinic_name_mr || '').trim().slice(0, 120),
         doctorNameEn,
         String(p.doctor_name_mr || '').trim().slice(0, 120),
+        String(p.doctor_reg_no || '').trim().slice(0, 80),
+        String(p.rx_header_extra || '').trim().slice(0, 300),
+        String(p.rx_footer_note || '').trim().slice(0, 500),
         String(p.phone || '').trim().slice(0, 30),
         String(p.address || '').trim().slice(0, 250),
         Math.max(0, Math.min(100000, Number(p.consult_fee) || 300)),
         Math.max(1, Math.min(120, Number(p.avg_consult_mins) || 10)),
         sanitizeLogoDataUrl(p.logo_data_url),
+        sanitizeLogoDataUrl(p.signature_data_url),
         existingCode || generateInstallationCode(),
         p.is_setup_complete ? 1 : 0,
       ]
@@ -1204,10 +1262,11 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     }
 
     const today = getTodayIsoDate();
+    const visitDate = isValidIsoDate(payload.visit_date) ? String(payload.visit_date).trim() : today;
     const followupDays = Math.max(0, Math.min(365, Math.round(Number(payload.followup_days) || 0)));
     let followupDate = '';
     if (followupDays > 0) {
-      const dt = new Date();
+      const dt = new Date(`${visitDate}T00:00:00`);
       dt.setDate(dt.getDate() + followupDays);
       const y = dt.getFullYear();
       const m = String(dt.getMonth() + 1).padStart(2, '0');
@@ -1246,20 +1305,21 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     const spo2 = String(payload.spo2 || '').trim().slice(0, 30);
     const diagnosis = String(payload.diagnosis || '').trim().slice(0, 300);
     const advice = String(payload.advice || '').trim().slice(0, 600);
+    const rxNote = String(payload.rx_note || '').trim().slice(0, 600);
 
     if (existingRx) {
       execSql(
-        `UPDATE prescriptions SET bp = ?, pulse = ?, temp = ?, weight = ?, spo2 = ?, diagnosis = ?,
-         medicines_json = ?, advice = ?, followup_days = ?, followup_date = ?, medicine_charges = ?
+        `UPDATE prescriptions SET visit_date = ?, bp = ?, pulse = ?, temp = ?, weight = ?, spo2 = ?, diagnosis = ?,
+         medicines_json = ?, advice = ?, rx_note = ?, followup_days = ?, followup_date = ?, medicine_charges = ?
          WHERE id = ?`,
-        [bp, pulse, temp, weight, spo2, diagnosis, JSON.stringify(rxMeds), advice, followupDays, followupDate, medicineCharges, existingRx.id]
+        [visitDate, bp, pulse, temp, weight, spo2, diagnosis, JSON.stringify(rxMeds), advice, rxNote, followupDays, followupDate, medicineCharges, existingRx.id]
       );
       rxId = existingRx.id;
     } else {
       execSql(
-        `INSERT INTO prescriptions (queue_id, patient_id, visit_date, bp, pulse, temp, weight, spo2, diagnosis, medicines_json, advice, followup_days, followup_date, medicine_charges)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [queueId, patientId, today, bp, pulse, temp, weight, spo2, diagnosis, JSON.stringify(rxMeds), advice, followupDays, followupDate, medicineCharges]
+        `INSERT INTO prescriptions (queue_id, patient_id, visit_date, bp, pulse, temp, weight, spo2, diagnosis, medicines_json, advice, rx_note, followup_days, followup_date, medicine_charges)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [queueId, patientId, visitDate, bp, pulse, temp, weight, spo2, diagnosis, JSON.stringify(rxMeds), advice, rxNote, followupDays, followupDate, medicineCharges]
       );
       const inserted = queryOne('SELECT id FROM prescriptions WHERE queue_id = ? ORDER BY id DESC LIMIT 1', [queueId]);
       rxId = inserted ? inserted.id : null;
@@ -1823,6 +1883,7 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
       replaceDbBytes(buf);
       migrateStaffPins(queryAll, execSql);
       ensureInstallationCode(queryAll, queryOne, execSql, process.env.CLINIC_INSTALL_CODE || '');
+      ensureRxHeaderColumns(queryAll, execSql);
       ensureRxTemplatesTable();
       emitQueueUpdated();
       emitConfigUpdated();
@@ -1854,9 +1915,11 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
 }
 
 module.exports = {
+  applyOwnerPinReset,
   attachClinicSyncServer,
   buildCsvWithBom,
   ensureInstallationCode,
+  ensureRxHeaderColumns,
   escapeCsvCell,
   generateInstallationCode,
   getLanUrls,

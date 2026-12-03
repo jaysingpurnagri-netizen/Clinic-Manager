@@ -11,6 +11,7 @@ import {
   computeRevenueReport,
   detectMobileInstallPlatform,
   estimateDosageQuantity,
+  extractMedicineStrength,
   filterGlobalSearchResults,
   flattenGlobalSearchItems,
   formatInstallationCode,
@@ -25,10 +26,15 @@ import {
   mergeTemplateMedicines,
   normalizeInstallationCode,
   parseMedicinesJson,
+  resolvePrescriptionNoteDisplay,
+  resolveRxHeaderConfig,
   sanitizeIndianPhoneDigits,
   sanitizeLogoDataUrl,
+  searchPharmacyInventoryForRx,
+  suggestDefaultRegimen,
   validateIndianMobile,
   validateStaffPin,
+  formatPrescriptionWhatsAppText,
 } from './clinicLogic';
 import { translations } from '../i18n/translations.js';
 
@@ -374,4 +380,196 @@ test('mobile install platform detector and QR URL builder support Android, iOS, 
   assert.equal(urls.tvDisplayUrl, 'http://192.168.1.45:3000/?tv=1');
   assert.equal(urls.mobileInstallUrl, 'http://192.168.1.45:3000/?install=1');
 });
+
+test('resolveRxHeaderConfig applies custom clinic name, doctor name, date, and extra header details', () => {
+  const baseConfig = {
+    clinic_name_en: 'Sahyadri Health Clinic',
+    clinic_name_mr: 'सह्याद्री हेल्थ क्लिनिक',
+    doctor_name_en: 'Dr. Rohan Kulkarni',
+    doctor_name_mr: 'डॉ. रोहन कुलकर्णी',
+    doctor_reg_no: 'MMC-12345',
+    address: 'Station Road, Pune',
+    phone: '9822011223',
+    rx_header_extra: 'OPD: 10 AM - 2 PM',
+  };
+
+  const defaults = resolveRxHeaderConfig({ config: baseConfig, lang: 'en' });
+  assert.equal(defaults.clinicName, 'Sahyadri Health Clinic');
+  assert.equal(defaults.doctorName, 'Dr. Rohan Kulkarni');
+  assert.equal(defaults.doctorRegNo, 'MMC-12345');
+  assert.equal(defaults.extraDetails, 'OPD: 10 AM - 2 PM');
+  assert.equal(isValidIsoDate(defaults.visitDate), true);
+
+  const customized = resolveRxHeaderConfig({
+    config: baseConfig,
+    override: {
+      clinicName: 'Arogya Care Polyclinic',
+      doctorName: 'Dr. Meera Joshi (MD)',
+      doctorRegNo: 'MMC-99881',
+      extraDetails: 'Mon–Sat 9 AM to 8 PM · Emergency Available',
+      visitDate: '2026-12-10',
+    },
+    lang: 'en',
+  });
+  assert.equal(customized.clinicName, 'Arogya Care Polyclinic');
+  assert.equal(customized.doctorName, 'Dr. Meera Joshi (MD)');
+  assert.equal(customized.doctorRegNo, 'MMC-99881');
+  assert.equal(customized.extraDetails, 'Mon–Sat 9 AM to 8 PM · Emergency Available');
+  assert.equal(customized.visitDate, '2026-12-10');
+
+  // Invalid date override safely falls back
+  const safeFallback = resolveRxHeaderConfig({
+    config: baseConfig,
+    override: { visitDate: 'not-a-date' },
+  });
+  assert.equal(isValidIsoDate(safeFallback.visitDate), true);
+
+  const waText = formatPrescriptionWhatsAppText({
+    lang: 'en',
+    clinicName: customized.clinicName,
+    doctorName: customized.doctorName,
+    doctorRegNo: customized.doctorRegNo,
+    extraDetails: customized.extraDetails,
+    patientName: 'Asha',
+    visitDate: customized.visitDate,
+    diagnosis: 'Fever',
+    medicines: [{ medicine_name: 'Paracetamol', dosage: '1-0-1', timing: 'after_food', duration_days: 3 }],
+    advice: 'Rest',
+    prescriptionNote: 'Valid for 15 days. Bring blood report on next visit.',
+    followupDays: 3,
+  });
+  assert.ok(waText.includes('*Arogya Care Polyclinic*'));
+  assert.ok(waText.includes('Dr. Meera Joshi (MD) (MMC-99881)'));
+  assert.ok(waText.includes('2026-12-10'));
+  assert.ok(waText.includes('Mon–Sat 9 AM to 8 PM'));
+  assert.ok(waText.includes('Note: Valid for 15 days. Bring blood report on next visit.'));
+});
+
+test('resolveRxHeaderConfig and resolvePrescriptionNoteDisplay handle digital signature and notes safely', () => {
+  const validPng = 'data:image/png;base64,iVBORw0KGgo=';
+  const header = resolveRxHeaderConfig({
+    config: {
+      clinic_name_en: 'Care Clinic',
+      doctor_name_en: 'Dr. Joshi',
+      signature_data_url: validPng,
+      rx_footer_note: 'Not valid for medico-legal purposes.',
+    },
+    override: {
+      signatureDataUrl: 'data:image/svg+xml,<svg onload=alert(1)>',
+    },
+  });
+  assert.equal(header.signatureDataUrl, '');
+  assert.equal(header.footerNote, 'Not valid for medico-legal purposes.');
+
+  const defaultHeader = resolveRxHeaderConfig({
+    config: {
+      clinic_name_en: 'Care Clinic',
+      doctor_name_en: 'Dr. Joshi',
+      signature_data_url: validPng,
+    },
+  });
+  assert.equal(defaultHeader.signatureDataUrl, validPng);
+
+  const bothNotes = resolvePrescriptionNoteDisplay({
+    visitNote: 'Monitor BP twice daily.',
+    clinicFooterNote: 'Bring previous reports on follow-up.',
+    lang: 'en',
+  });
+  assert.equal(bothNotes.primaryNote, 'Monitor BP twice daily.');
+  assert.equal(bothNotes.clinicDisclaimer, 'Bring previous reports on follow-up.');
+
+  const dedupedNotes = resolvePrescriptionNoteDisplay({
+    visitNote: 'Bring previous reports on follow-up.',
+    clinicFooterNote: 'Bring previous reports on follow-up.',
+    lang: 'en',
+  });
+  assert.equal(dedupedNotes.primaryNote, 'Bring previous reports on follow-up.');
+  assert.equal(dedupedNotes.clinicDisclaimer, '');
+
+  const fallbackDefault = resolvePrescriptionNoteDisplay({
+    visitNote: '',
+    clinicFooterNote: '',
+    lang: 'en',
+    useDefaultFallback: true,
+  });
+  assert.ok(fallbackDefault.primaryNote.includes('complete the full course'));
+});
+
+test('extractMedicineStrength, suggestDefaultRegimen, and searchPharmacyInventoryForRx rank matches with dosages and stock', () => {
+  assert.equal(extractMedicineStrength('Paracetamol 650mg'), '650mg');
+  assert.equal(extractMedicineStrength('Amoxicillin + Clav 625'), '625');
+  assert.equal(extractMedicineStrength('Plain Syrup'), '');
+
+  const customTemplates = [
+    {
+      name: 'Custom Acid Protocol',
+      diagnosis: 'APD',
+      medicines_json: JSON.stringify([
+        { medicine_name: 'Pantoprazole 40mg', dosage: '1-0-1', timing: 'before_food', duration_days: 10 },
+      ]),
+      advice: '',
+      followup_days: 7,
+    },
+  ];
+
+  // Saved template overrides generic clinical default
+  const pantopRegimen = suggestDefaultRegimen('Pantoprazole 40mg', customTemplates);
+  assert.equal(pantopRegimen.dosage, '1-0-1');
+  assert.equal(pantopRegimen.timing, 'before_food');
+  assert.equal(pantopRegimen.durationDays, 10);
+
+  // Generic clinical default applies when not in template
+  const azithroRegimen = suggestDefaultRegimen('Azithromycin 500mg', customTemplates);
+  assert.equal(azithroRegimen.dosage, '1-0-0');
+  assert.equal(azithroRegimen.timing, 'after_food');
+  assert.equal(azithroRegimen.durationDays, 3);
+
+  const inventory = [
+    { id: 1, name: 'Paracetamol 650mg', batch_no: 'PCM-204', expiry_date: '2027-08-15', stock_qty: 140, min_stock: 25, mrp: 32, supplier: 'Cipla' },
+    { id: 2, name: 'Azithromycin 500mg', batch_no: 'AZM-112', expiry_date: '2027-05-20', stock_qty: 0, min_stock: 20, mrp: 118, supplier: 'Sun Pharma' },
+    { id: 3, name: 'Amoxicillin + Clav 625', batch_no: 'AMC-884', expiry_date: '2026-12-18', stock_qty: 11, min_stock: 15, mrp: 195, supplier: 'Alkem' },
+    { id: 4, name: 'ORS Electrolyte Sachet', batch_no: 'ORS-019', expiry_date: '2026-11-10', stock_qty: 8, min_stock: 15, mrp: 22, supplier: 'FDC' },
+  ];
+
+  const paraMatches = searchPharmacyInventoryForRx({
+    query: 'para',
+    inventory,
+    templates: customTemplates,
+    referenceDate: '2026-12-03',
+  });
+  assert.equal(paraMatches.length, 1);
+  assert.equal(paraMatches[0].name, 'Paracetamol 650mg');
+  assert.equal(paraMatches[0].strength, '650mg');
+  assert.equal(paraMatches[0].suggestedDosage, '1-0-1');
+  assert.equal(paraMatches[0].stockQty, 140);
+  assert.equal(paraMatches[0].stockStatus, 'ok');
+
+  // Matching by strength/dosage substring
+  const strengthMatches = searchPharmacyInventoryForRx({
+    query: '500mg',
+    inventory,
+    referenceDate: '2026-12-03',
+  });
+  assert.equal(strengthMatches.length, 1);
+  assert.equal(strengthMatches[0].name, 'Azithromycin 500mg');
+  assert.equal(strengthMatches[0].stockStatus, 'out_of_stock');
+
+  // Matching by expiring/expired/low stock flags
+  const amoxMatches = searchPharmacyInventoryForRx({
+    query: 'amox',
+    inventory,
+    referenceDate: '2026-12-03',
+  });
+  assert.equal(amoxMatches[0].stockStatus, 'expiring_soon');
+
+  const orsMatches = searchPharmacyInventoryForRx({
+    query: 'ors',
+    inventory,
+    referenceDate: '2026-12-03',
+  });
+  assert.equal(orsMatches[0].stockStatus, 'expired');
+});
+
+
+
 

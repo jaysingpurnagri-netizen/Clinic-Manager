@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
 import { Building2, Upload, Trash2, CheckCircle2, Languages, Sun, Moon, KeyRound } from 'lucide-react';
 import { translations } from '../i18n/translations';
-import { formatInstallationCode, isValidLogoDataUrl } from '../utils/clinicLogic';
+import { CLINIC_RX_NOTE_PRESETS, DEFAULT_CLINIC_RX_NOTE, formatInstallationCode, isValidLogoDataUrl } from '../utils/clinicLogic';
+import SignaturePadField from '../components/SignaturePadField';
 
 export default function SetupWizard({
   lang,
@@ -21,11 +22,15 @@ export default function SetupWizard({
     clinic_name_mr: config?.clinic_name_mr || 'सह्याद्री हेल्थ क्लिनिक',
     doctor_name_en: config?.doctor_name_en || 'Dr. Rohan Kulkarni (MBBS, MD)',
     doctor_name_mr: config?.doctor_name_mr || 'डॉ. रोहन कुलकर्णी',
+    doctor_reg_no: config?.doctor_reg_no || '',
+    rx_header_extra: config?.rx_header_extra || '',
+    rx_footer_note: config?.rx_footer_note || DEFAULT_CLINIC_RX_NOTE[lang === 'mr' ? 'mr' : 'en'],
     phone: config?.phone || '9822011223',
     address: config?.address || 'Station Road, Pune 411001',
     consult_fee: config?.consult_fee ?? 300,
     avg_consult_mins: config?.avg_consult_mins ?? 10,
     logo_data_url: config?.logo_data_url || '',
+    signature_data_url: config?.signature_data_url || '',
   });
   const [saving, setSaving] = useState(false);
 
@@ -73,6 +78,7 @@ export default function SetupWizard({
       if (!saved || saved.error || saved.ok === false) {
         if (saved?.error === 'FORBIDDEN') showToast(t.ownerRequiredError, 'error');
         else if (saved?.error === 'INVALID_LOGO') showToast(t.invalidLogoError, 'error');
+        else if (saved?.error === 'INVALID_SIGNATURE') showToast(t.invalidSignatureError, 'error');
         else showToast(t.genericSaveError, 'error');
         return;
       }
@@ -189,6 +195,34 @@ export default function SetupWizard({
             </div>
 
             <div>
+              <label className="block text-sm font-medium mb-1.5" htmlFor="doctor_reg_no">
+                {t.doctorRegNoLabel}
+              </label>
+              <input
+                id="doctor_reg_no"
+                type="text"
+                value={form.doctor_reg_no}
+                onChange={(e) => setForm({ ...form, doctor_reg_no: e.target.value })}
+                placeholder={t.doctorRegNoPlaceholder}
+                className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-teal-500"
+              />
+            </div>
+
+            <div>
+              <label className="block text-sm font-medium mb-1.5" htmlFor="rx_header_extra">
+                {t.rxHeaderExtraLabel}
+              </label>
+              <input
+                id="rx_header_extra"
+                type="text"
+                value={form.rx_header_extra}
+                onChange={(e) => setForm({ ...form, rx_header_extra: e.target.value })}
+                placeholder={t.rxHeaderExtraPlaceholder}
+                className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-teal-500"
+              />
+            </div>
+
+            <div>
               <label className="block text-sm font-medium mb-1.5" htmlFor="clinic_phone">
                 {t.clinicPhoneLabel}
               </label>
@@ -242,6 +276,50 @@ export default function SetupWizard({
                 className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums focus:outline-none focus:ring-2 focus:ring-teal-500"
               />
             </div>
+
+            <div className="md:col-span-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                <label className="block text-sm font-medium" htmlFor="rx_footer_note">
+                  {t.rxFooterNoteLabel}
+                </label>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {CLINIC_RX_NOTE_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() =>
+                        setForm((prev) => ({
+                          ...prev,
+                          rx_footer_note: lang === 'mr' ? preset.textMr : preset.textEn,
+                        }))
+                      }
+                      className="px-2 py-0.5 text-[11px] font-medium rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 hover:border-teal-500 text-slate-700 dark:text-slate-300"
+                    >
+                      {lang === 'mr' ? preset.labelMr : preset.labelEn}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <textarea
+                id="rx_footer_note"
+                rows={2}
+                value={form.rx_footer_note}
+                onChange={(e) => setForm({ ...form, rx_footer_note: e.target.value })}
+                placeholder={t.rxFooterNotePlaceholder}
+                className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-teal-500"
+              />
+            </div>
+          </div>
+
+          <div className="pt-4 border-t border-slate-200 dark:border-slate-800">
+            <SignaturePadField
+              lang={lang}
+              value={form.signature_data_url}
+              onChange={(dataUrl) => setForm((prev) => ({ ...prev, signature_data_url: dataUrl }))}
+              api={api}
+              onError={(msg) => showToast(msg, 'error')}
+              idPrefix="setup-sig"
+            />
           </div>
 
           <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">

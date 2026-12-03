@@ -417,8 +417,10 @@ export default function App() {
             lang={lang}
             config={config}
             api={api}
+            currentUser={currentUser}
             queueState={queueState}
             onQueueChange={setQueueState}
+            onConfigUpdated={setConfig}
             showToast={showToast}
           />
         )}

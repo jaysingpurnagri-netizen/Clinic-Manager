@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Lock, Languages, Sun, Moon, Stethoscope, Delete } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Lock, Languages, Sun, Moon, Stethoscope, Delete, KeyRound, ShieldCheck, X, Copy } from 'lucide-react';
 import { translations } from '../i18n/translations';
 import { PWAInstallButton } from '../components/PWAInstallButton';
 import { ConnectedDevicesButton } from '../components/ConnectedDevicesModal';
@@ -19,6 +19,27 @@ export default function StaffLoginGate({
   const [pin, setPin] = useState('');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [showPinHelp, setShowPinHelp] = useState(false);
+  const [copiedCmd, setCopiedCmd] = useState('');
+
+  useEffect(() => {
+    if (!showPinHelp) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') setShowPinHelp(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showPinHelp]);
+
+  const handleCopyCommand = async (id, text) => {
+    try {
+      await navigator.clipboard?.writeText(text);
+      setCopiedCmd(id);
+      setTimeout(() => setCopiedCmd(''), 2000);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
 
   const clinicTitle =
     lang === 'mr' ? config?.clinic_name_mr || config?.clinic_name_en : config?.clinic_name_en;
@@ -185,7 +206,90 @@ export default function StaffLoginGate({
             {t.loginButton}
           </button>
         </form>
+
+        <div className="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 text-center">
+          <button
+            type="button"
+            onClick={() => setShowPinHelp(true)}
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-teal-700 dark:hover:text-teal-300"
+          >
+            <KeyRound className="w-3.5 h-3.5" />
+            <span>{t.forgotOwnerPinBtn}</span>
+          </button>
+        </div>
       </div>
+
+      {showPinHelp && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="forgot-owner-pin-title"
+          className="fixed inset-0 z-50 bg-slate-950/70 flex items-center justify-center p-4 overflow-y-auto"
+        >
+          <div className="max-w-lg w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-4 shadow-xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-lg bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-400 flex items-center justify-center shrink-0">
+                  <KeyRound className="w-4 h-4" />
+                </div>
+                <h2 id="forgot-owner-pin-title" className="text-base font-bold">
+                  {t.forgotOwnerPinTitle}
+                </h2>
+              </div>
+              <button
+                type="button"
+                aria-label={t.close}
+                onClick={() => setShowPinHelp(false)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              {t.forgotOwnerPinDesc}
+            </p>
+
+            <div className="flex items-start gap-2.5 p-3 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 text-xs text-emerald-800 dark:text-emerald-200">
+              <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600 dark:text-emerald-400" />
+              <span>{t.forgotOwnerPinSafeNote}</span>
+            </div>
+
+            <div className="space-y-3 text-xs">
+              {[
+                { id: 'cli', label: t.forgotOwnerPinStepCli, cmd: 'npm run reset-owner-pin -- 5678' },
+                { id: 'exe', label: t.forgotOwnerPinStepExe, cmd: '"Clinic Manager.exe" --reset-owner-pin=5678' },
+                { id: 'env', label: t.forgotOwnerPinStepEnv, cmd: 'RESET_OWNER_PIN=5678' },
+              ].map((item) => (
+                <div key={item.id} className="space-y-1">
+                  <div className="font-semibold text-slate-700 dark:text-slate-200">{item.label}</div>
+                  <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 font-mono text-[11px] overflow-x-auto">
+                    <code className="whitespace-nowrap">{item.cmd}</code>
+                    <button
+                      type="button"
+                      onClick={() => handleCopyCommand(item.id, item.cmd)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-sans font-medium rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 shrink-0"
+                    >
+                      <Copy className="w-3 h-3" />
+                      <span>{copiedCmd === item.id ? '✓' : t.copyBtn}</span>
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="pt-2 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setShowPinHelp(false)}
+                className="px-4 py-2 text-xs font-semibold rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:opacity-90"
+              >
+                {t.close}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <div className="h-4" />
     </div>

@@ -10,20 +10,39 @@ import {
   CheckCircle2,
   BookmarkPlus,
   FileText,
+  Eye,
+  SlidersHorizontal,
+  RotateCcw,
+  Save,
   X,
 } from 'lucide-react';
 import { translations } from '../i18n/translations';
 import {
   applyPrescriptionTemplate,
+  CLINIC_RX_NOTE_PRESETS,
   estimateDosageQuantity,
   formatPrescriptionWhatsAppText,
   getTodayIsoDate,
   parseMedicinesJson,
+  resolvePrescriptionNoteDisplay,
+  resolveRxHeaderConfig,
   sanitizeIndianPhoneDigits,
+  searchPharmacyInventoryForRx,
 } from '../utils/clinicLogic';
 import PatientMedicalHistory from '../components/PatientMedicalHistory';
+import SignaturePadField from '../components/SignaturePadField';
+import MedicineAutocompleteInput from '../components/MedicineAutocompleteInput';
 
-export default function DoctorConsult({ lang, config, api, queueState, onQueueChange, showToast }) {
+export default function DoctorConsult({
+  lang,
+  config,
+  api,
+  currentUser,
+  queueState,
+  onQueueChange,
+  onConfigUpdated,
+  showToast,
+}) {
   const t = translations[lang] || translations.en;
 
   const [selectedTokenId, setSelectedTokenId] = useState(null);
@@ -37,9 +56,15 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
   const [templateName, setTemplateName] = useState('');
   const [savingTemplate, setSavingTemplate] = useState(false);
 
+  const [showHeaderEditor, setShowHeaderEditor] = useState(false);
+  const [headerOverride, setHeaderOverride] = useState({});
+  const [savingDefaults, setSavingDefaults] = useState(false);
+  const [editInPreview, setEditInPreview] = useState(false);
+
   const [vitals, setVitals] = useState({ bp: '', pulse: '', temp: '', weight: '', spo2: '' });
   const [diagnosis, setDiagnosis] = useState('');
   const [advice, setAdvice] = useState('');
+  const [rxNote, setRxNote] = useState('');
   const [followupDays, setFollowupDays] = useState(0);
 
   const [medSearch, setMedSearch] = useState('');
@@ -50,7 +75,82 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
 
   const [showRxPreview, setShowRxPreview] = useState(false);
   const [previewSnapshot, setPreviewSnapshot] = useState(null);
+  const [lastSavedRx, setLastSavedRx] = useState(null);
   const [saving, setSaving] = useState(false);
+
+  const resolvedHeader = useMemo(
+    () => resolveRxHeaderConfig({ config, override: headerOverride, lang }),
+    [config, headerOverride, lang]
+  );
+
+  const canSaveClinicDefaults = currentUser?.role === 'OWNER' || Boolean(api?.isElectron);
+
+  const updateHeaderField = (field, value) => {
+    setHeaderOverride((prev) => ({ ...prev, [field]: value }));
+    if (showRxPreview) {
+      setPreviewSnapshot((prev) => {
+        if (!prev) return prev;
+        const nextHeader = {
+          ...(prev.header || resolvedHeader),
+          [field]: value,
+        };
+        if (prev.rxKey && lastSavedRx?.rxKey === prev.rxKey) {
+          setLastSavedRx((saved) => (saved ? { ...saved, header: nextHeader } : saved));
+        }
+        return { ...prev, header: nextHeader };
+      });
+    }
+  };
+
+  const handleResetHeaderDefaults = () => {
+    setHeaderOverride({});
+    if (showRxPreview) {
+      const fresh = resolveRxHeaderConfig({ config, override: {}, lang });
+      setPreviewSnapshot((prev) => {
+        if (!prev) return prev;
+        if (prev.rxKey && lastSavedRx?.rxKey === prev.rxKey) {
+          setLastSavedRx((saved) => (saved ? { ...saved, header: fresh } : saved));
+        }
+        return { ...prev, header: fresh };
+      });
+    }
+  };
+
+  const handleSaveHeaderDefaults = async () => {
+    if (!canSaveClinicDefaults || !api?.saveConfig) return;
+    if (!resolvedHeader.clinicName.trim() || !resolvedHeader.doctorName.trim()) {
+      showToast(t.setupValidationError, 'error');
+      return;
+    }
+    setSavingDefaults(true);
+    try {
+      const payload = {
+        clinic_name_en: lang === 'mr' ? config?.clinic_name_en || resolvedHeader.clinicName : resolvedHeader.clinicName,
+        clinic_name_mr: lang === 'mr' ? resolvedHeader.clinicName : config?.clinic_name_mr || '',
+        doctor_name_en: lang === 'mr' ? config?.doctor_name_en || resolvedHeader.doctorName : resolvedHeader.doctorName,
+        doctor_name_mr: lang === 'mr' ? resolvedHeader.doctorName : config?.doctor_name_mr || '',
+        doctor_reg_no: resolvedHeader.doctorRegNo,
+        rx_header_extra: resolvedHeader.extraDetails,
+        rx_footer_note: resolvedHeader.footerNote,
+        phone: resolvedHeader.phone,
+        address: resolvedHeader.address,
+        consult_fee: config?.consult_fee ?? 300,
+        avg_consult_mins: config?.avg_consult_mins ?? 10,
+        logo_data_url: config?.logo_data_url || '',
+        signature_data_url: resolvedHeader.signatureDataUrl || '',
+        is_setup_complete: config?.is_setup_complete ?? 1,
+      };
+      const saved = await api.saveConfig(payload);
+      if (!saved || saved.error || saved.ok === false) {
+        showToast(t.genericSaveError, 'error');
+        return;
+      }
+      onConfigUpdated?.(saved);
+      showToast(t.rxDefaultsSavedToast, 'success');
+    } finally {
+      setSavingDefaults(false);
+    }
+  };
 
   const selectableQueue = useMemo(() => {
     const entries = queueState?.entries || [];
@@ -73,6 +173,12 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
       setPatientsList(safe);
     });
     api.getRxTemplates?.().then((list) => setRxTemplates(Array.isArray(list) ? list : []));
+    const unsubStock = api.onStockUpdated?.((updated) => {
+      if (Array.isArray(updated)) {
+        setMedicinesInventory(updated);
+      }
+    });
+    return () => unsubStock?.();
   }, [api]);
 
   useEffect(() => {
@@ -83,16 +189,24 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
     }
   }, [activePatient, patientsList]);
 
-  const filteredSuggestions = useMemo(() => {
-    const q = medSearch.trim().toLowerCase();
-    if (!q) return medicinesInventory.slice(0, 6);
-    return medicinesInventory.filter((m) => m.name.toLowerCase().includes(q)).slice(0, 8);
-  }, [medSearch, medicinesInventory]);
+  const filteredSuggestions = useMemo(
+    () =>
+      searchPharmacyInventoryForRx({
+        query: medSearch,
+        inventory: medicinesInventory,
+        templates: rxTemplates,
+        limit: 6,
+      }),
+    [medSearch, medicinesInventory, rxTemplates]
+  );
 
   useEffect(() => {
     if (!showRxPreview) return undefined;
     const onKeyDown = (e) => {
-      if (e.key === 'Escape') setShowRxPreview(false);
+      if (e.key === 'Escape') {
+        setShowRxPreview(false);
+        setEditInPreview(false);
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -110,22 +224,41 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
     }
   };
 
-  const handleAddMedicine = (overrideName) => {
+  const handleAddMedicine = (overrideName, overrideRegimen = null) => {
     const name = (overrideName ?? medSearch).trim();
     if (!name) return;
-    const days = Math.max(1, Number(durationDays) || 1);
-    const qty = estimateDosageQuantity(dosage, days);
+    const nextDosage = String(overrideRegimen?.dosage ?? dosage).trim() || '1-0-1';
+    const nextTiming = overrideRegimen?.timing ?? timing;
+    const days = Math.max(1, Number(overrideRegimen?.durationDays ?? durationDays) || 1);
+    const qty = estimateDosageQuantity(nextDosage, days);
     setRxMedicines((prev) => [
       ...prev,
       {
         medicine_name: name,
-        dosage: dosage.trim() || '1-0-1',
-        timing,
+        dosage: nextDosage,
+        timing: nextTiming,
         duration_days: days,
         qty,
       },
     ]);
     setMedSearch('');
+  };
+
+  const handleSelectInventorySuggestion = (suggestion) => {
+    if (!suggestion) return;
+    setMedSearch(suggestion.name);
+    setDosage(suggestion.suggestedDosage || '1-0-1');
+    setTiming(suggestion.suggestedTiming || 'after_food');
+    setDurationDays(Math.max(1, Number(suggestion.suggestedDurationDays) || 5));
+  };
+
+  const handleQuickAddInventorySuggestion = (suggestion) => {
+    if (!suggestion) return;
+    handleAddMedicine(suggestion.name, {
+      dosage: suggestion.suggestedDosage,
+      timing: suggestion.suggestedTiming,
+      durationDays: suggestion.suggestedDurationDays,
+    });
   };
 
   const handleApplyTemplate = (tpl) => {
@@ -198,21 +331,26 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
     }
     setSaving(true);
     const snapshot = {
+      rxKey: Date.now(),
       patient: { ...activePatient },
       vitals: { ...vitals },
       diagnosis: diagnosis.trim(),
       rxMedicines: [...rxMedicines],
       advice: advice.trim(),
+      rxNote: rxNote.trim(),
       followupDays: Number(followupDays) || 0,
+      header: { ...resolvedHeader },
     };
     try {
       const res = await api.saveConsultation({
         queue_id: activePatient.id,
         patient_id: activePatient.patient_id,
+        visit_date: resolvedHeader.visitDate,
         ...vitals,
         diagnosis: diagnosis.trim(),
         medicines: rxMedicines,
         advice: advice.trim(),
+        rx_note: rxNote.trim(),
         followup_days: Number(followupDays) || 0,
       });
       if (!res || res.error || res.ok === false) {
@@ -226,10 +364,15 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
       api.getPatients?.().then((list) => {
         if (Array.isArray(list)) setPatientsList(list);
       });
+      api.getMedicines?.().then((list) => {
+        if (Array.isArray(list)) setMedicinesInventory(list);
+      });
       showToast(t.rxSavedToast, 'success');
+      setLastSavedRx(snapshot);
       setVitals({ bp: '', pulse: '', temp: '', weight: '', spo2: '' });
       setDiagnosis('');
       setAdvice('');
+      setRxNote('');
       setFollowupDays(0);
       setRxMedicines([]);
       setSelectedTokenId(null);
@@ -243,11 +386,6 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
       setSaving(false);
     }
   };
-
-  const clinicTitle =
-    lang === 'mr' ? config?.clinic_name_mr || config?.clinic_name_en : config?.clinic_name_en;
-  const doctorTitle =
-    lang === 'mr' ? config?.doctor_name_mr || config?.doctor_name_en : config?.doctor_name_en;
 
   const timingLabel = (key) => {
     if (key === 'before_food') return t.timingBeforeFood;
@@ -265,13 +403,16 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
     }
     const text = formatPrescriptionWhatsAppText({
       lang,
-      clinicName: clinicTitle || t.appName,
-      doctorName: doctorTitle || '',
+      clinicName: resolvedHeader.clinicName || t.appName,
+      doctorName: resolvedHeader.doctorName || '',
+      doctorRegNo: resolvedHeader.doctorRegNo,
+      extraDetails: resolvedHeader.extraDetails,
       patientName: activePatient.full_name,
-      visitDate: getTodayIsoDate(),
+      visitDate: resolvedHeader.visitDate,
       diagnosis,
       medicines: rxMedicines,
       advice,
+      prescriptionNote: rxNote.trim() || resolvedHeader.footerNote,
       followupDays: Number(followupDays) || 0,
     });
     const url = `https://wa.me/91${cleanDigits}?text=${encodeURIComponent(text)}`;
@@ -281,12 +422,219 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
     }
   };
 
+  const modalHeader = useMemo(() => {
+    if (!previewSnapshot) return resolvedHeader;
+    return resolveRxHeaderConfig({
+      config,
+      override: previewSnapshot.header || headerOverride,
+      lang,
+      fallbackDate: previewSnapshot.header?.visitDate || resolvedHeader.visitDate,
+    });
+  }, [previewSnapshot, config, headerOverride, lang, resolvedHeader]);
+
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-bold tracking-tight">{t.consultTitle}</h1>
-        <p className="text-sm text-slate-500 dark:text-slate-400">{t.consultSubtitle}</p>
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-bold tracking-tight">{t.consultTitle}</h1>
+          <p className="text-sm text-slate-500 dark:text-slate-400">{t.consultSubtitle}</p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {lastSavedRx && (
+            <button
+              type="button"
+              onClick={() => {
+                setPreviewSnapshot(lastSavedRx);
+                setShowRxPreview(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-teal-300 dark:border-teal-800 bg-teal-50 dark:bg-teal-950/40 text-teal-800 dark:text-teal-200 hover:bg-teal-100 dark:hover:bg-teal-900/50 whitespace-nowrap"
+            >
+              <Eye className="w-3.5 h-3.5" />
+              <span>{t.previewSavedRxBtn}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            data-testid="toggle-rx-header-btn"
+            aria-expanded={showHeaderEditor}
+            onClick={() => setShowHeaderEditor((v) => !v)}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border whitespace-nowrap transition-colors ${
+              showHeaderEditor
+                ? 'border-teal-600 bg-teal-600 text-white'
+                : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            <span>{t.rxHeaderTemplateBtn}</span>
+          </button>
+        </div>
       </div>
+
+      {showHeaderEditor && (
+        <div
+          data-testid="rx-header-editor"
+          className="bg-white dark:bg-slate-900 border border-teal-200 dark:border-teal-900 rounded-xl p-4 sm:p-5 space-y-4"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-bold text-teal-800 dark:text-teal-300">
+                {t.rxHeaderTemplateTitle}
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">{t.rxHeaderTemplateHint}</p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleResetHeaderDefaults}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>{t.resetHeaderDefaultsBtn}</span>
+              </button>
+              {canSaveClinicDefaults && (
+                <button
+                  type="button"
+                  disabled={savingDefaults}
+                  onClick={handleSaveHeaderDefaults}
+                  className="inline-flex items-center gap-1 px-3 py-1 text-xs font-semibold rounded-lg bg-teal-600 hover:bg-teal-700 text-white disabled:opacity-60"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>{t.saveToClinicDefaultsBtn}</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <div>
+              <label className="block text-xs font-medium mb-1" htmlFor="rx-hdr-clinic">
+                {t.rxHeaderClinicNameLabel}
+              </label>
+              <input
+                id="rx-hdr-clinic"
+                type="text"
+                value={resolvedHeader.clinicName}
+                onChange={(e) => updateHeaderField('clinicName', e.target.value)}
+                className="w-full px-2.5 py-1.5 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-teal-500"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium mb-1" htmlFor="rx-hdr-doctor">
+                {t.rxHeaderDoctorNameLabel}
+              </label>
+              <input
+                id="rx-hdr-doctor"
+                type="text"
+                value={resolvedHeader.doctorName}
+                onChange={(e) => updateHeaderField('doctorName', e.target.value)}
+                className="w-full px-2.5 py-1.5 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-teal-500"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium mb-1" htmlFor="rx-hdr-reg">
+                {t.doctorRegNoLabel}
+              </label>
+              <input
+                id="rx-hdr-reg"
+                type="text"
+                value={resolvedHeader.doctorRegNo}
+                placeholder={t.doctorRegNoPlaceholder}
+                onChange={(e) => updateHeaderField('doctorRegNo', e.target.value)}
+                className="w-full px-2.5 py-1.5 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-teal-500"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium mb-1" htmlFor="rx-hdr-date">
+                {t.rxDateFieldLabel}
+              </label>
+              <input
+                id="rx-hdr-date"
+                type="date"
+                value={resolvedHeader.visitDate}
+                onChange={(e) => updateHeaderField('visitDate', e.target.value)}
+                className="w-full px-2.5 py-1.5 text-sm font-mono tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-teal-500"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium mb-1" htmlFor="rx-hdr-phone">
+                {t.clinicPhoneLabel}
+              </label>
+              <input
+                id="rx-hdr-phone"
+                type="text"
+                value={resolvedHeader.phone}
+                onChange={(e) => updateHeaderField('phone', e.target.value)}
+                className="w-full px-2.5 py-1.5 text-sm tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-teal-500"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium mb-1" htmlFor="rx-hdr-address">
+                {t.clinicAddressLabel}
+              </label>
+              <input
+                id="rx-hdr-address"
+                type="text"
+                value={resolvedHeader.address}
+                onChange={(e) => updateHeaderField('address', e.target.value)}
+                className="w-full px-2.5 py-1.5 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-teal-500"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-medium mb-1" htmlFor="rx-hdr-extra">
+                {t.rxHeaderExtraLabel}
+              </label>
+              <input
+                id="rx-hdr-extra"
+                type="text"
+                value={resolvedHeader.extraDetails}
+                placeholder={t.rxHeaderExtraPlaceholder}
+                onChange={(e) => updateHeaderField('extraDetails', e.target.value)}
+                className="w-full px-2.5 py-1.5 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-teal-500"
+              />
+            </div>
+            <div className="sm:col-span-2 lg:col-span-4 pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="block text-xs font-medium" htmlFor="rx-hdr-footer-note">
+                  {t.rxFooterNoteLabel}
+                </label>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {CLINIC_RX_NOTE_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() =>
+                        updateHeaderField('footerNote', lang === 'mr' ? preset.textMr : preset.textEn)
+                      }
+                      className="px-2 py-0.5 text-[11px] font-medium rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 hover:border-teal-500 text-slate-700 dark:text-slate-300"
+                    >
+                      {lang === 'mr' ? preset.labelMr : preset.labelEn}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <textarea
+                id="rx-hdr-footer-note"
+                rows={2}
+                value={resolvedHeader.footerNote}
+                placeholder={t.rxFooterNotePlaceholder}
+                onChange={(e) => updateHeaderField('footerNote', e.target.value)}
+                className="w-full px-2.5 py-1.5 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-teal-500"
+              />
+            </div>
+            <div className="sm:col-span-2 lg:col-span-4 pt-2 border-t border-slate-200 dark:border-slate-800">
+              <SignaturePadField
+                lang={lang}
+                value={resolvedHeader.signatureDataUrl}
+                onChange={(dataUrl) => updateHeaderField('signatureDataUrl', dataUrl)}
+                api={api}
+                onError={(msg) => showToast(msg, 'error')}
+                compact
+                idPrefix="consult-hdr-sig"
+              />
+            </div>
+          </div>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Left column: Queue & Past Visits */}
@@ -338,11 +686,83 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
             onSelectPatient={(p) => setHistoryPatient(p)}
             refreshKey={historyRefreshKey}
             onLoadVisitMeds={activePatient ? handleCopyVisitMeds : undefined}
+            onPreviewVisit={(visit, profile, meds) => {
+              setPreviewSnapshot({
+                patient: {
+                  full_name: profile?.full_name || '',
+                  age: profile?.age ?? '',
+                  gender: profile?.gender || '',
+                  mobile: profile?.mobile || '',
+                  token_number: visit.token_number || '-',
+                },
+                vitals: {
+                  bp: visit.bp || '',
+                  pulse: visit.pulse || '',
+                  temp: visit.temp || '',
+                  weight: visit.weight || '',
+                  spo2: visit.spo2 || '',
+                },
+                diagnosis: visit.diagnosis || '',
+                rxMedicines: meds || [],
+                advice: visit.advice || '',
+                rxNote: visit.rx_note || '',
+                followupDays: Number(visit.followup_days) || 0,
+                header: resolveRxHeaderConfig({
+                  config,
+                  override: headerOverride,
+                  lang,
+                  fallbackDate: visit.visit_date || resolvedHeader.visitDate,
+                }),
+              });
+              setShowRxPreview(true);
+            }}
           />
         </div>
 
         {/* Right column: Consultation Editor */}
         <div className="lg:col-span-8 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-6">
+          {lastSavedRx && (
+            <div
+              data-testid="post-save-rx-banner"
+              className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-xl bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-800"
+            >
+              <div className="flex items-start gap-3 min-w-0">
+                <CheckCircle2 className="w-5 h-5 text-teal-600 dark:text-teal-400 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <div className="text-sm font-bold text-teal-900 dark:text-teal-100">
+                    {t.rxCreatedBannerTitle} — #{lastSavedRx.patient?.token_number} {lastSavedRx.patient?.full_name}
+                  </div>
+                  <p className="text-xs text-teal-700 dark:text-teal-300 mt-0.5">
+                    {t.rxCreatedBannerDesc} ({lastSavedRx.header?.visitDate || resolvedHeader.visitDate} ·{' '}
+                    {lastSavedRx.rxMedicines?.length || 0} {t.medsCountUnit})
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  data-testid="post-save-preview-btn"
+                  onClick={() => {
+                    setPreviewSnapshot(lastSavedRx);
+                    setShowRxPreview(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-teal-600 hover:bg-teal-700 text-white whitespace-nowrap"
+                >
+                  <Eye className="w-4 h-4" />
+                  <span>{t.previewSavedRxBtn}</span>
+                </button>
+                <button
+                  type="button"
+                  aria-label={t.close}
+                  onClick={() => setLastSavedRx(null)}
+                  className="p-1.5 rounded-lg text-teal-700 dark:text-teal-300 hover:bg-teal-100 dark:hover:bg-teal-900/50"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          )}
+
           {!activePatient ? (
             <div className="py-16 text-center text-slate-500 dark:text-slate-400 text-sm">
               <Stethoscope className="w-8 h-8 mx-auto mb-3 text-slate-400" />
@@ -562,24 +982,23 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
                   )}
                 </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-12 gap-2">
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-start">
                   <div className="md:col-span-5">
-                    <input
-                      type="text"
-                      list="rx-med-suggestions"
+                    <MedicineAutocompleteInput
                       value={medSearch}
-                      onChange={(e) => setMedSearch(e.target.value)}
-                      placeholder={t.searchMedicinePlaceholder}
-                      className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                      onChange={setMedSearch}
+                      onSelectSuggestion={handleSelectInventorySuggestion}
+                      onQuickAddSuggestion={handleQuickAddInventorySuggestion}
+                      onEnterWithNoHighlight={() => handleAddMedicine()}
+                      inventory={medicinesInventory}
+                      templates={rxTemplates}
+                      timingLabel={timingLabel}
+                      t={t}
                     />
-                    <datalist id="rx-med-suggestions">
-                      {filteredSuggestions.map((m) => (
-                        <option key={m.id} value={m.name} />
-                      ))}
-                    </datalist>
                   </div>
                   <div className="md:col-span-2">
                     <input
+                      id="rx-dosage"
                       type="text"
                       aria-label={t.dosageLabel}
                       value={dosage}
@@ -590,6 +1009,7 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
                   </div>
                   <div className="md:col-span-2">
                     <select
+                      id="rx-timing"
                       aria-label={t.timingLabel}
                       value={timing}
                       onChange={(e) => setTiming(e.target.value)}
@@ -603,6 +1023,7 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
                   </div>
                   <div className="md:col-span-1">
                     <input
+                      id="rx-duration"
                       type="number"
                       min="1"
                       aria-label={t.durationLabel}
@@ -614,6 +1035,7 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
                   <div className="md:col-span-2">
                     <button
                       type="button"
+                      data-testid="rx-add-medicine-btn"
                       onClick={() => handleAddMedicine()}
                       className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-sm font-semibold rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:opacity-90 whitespace-nowrap"
                     >
@@ -625,14 +1047,28 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
 
                 {/* Quick medicine chips from stock */}
                 <div className="flex flex-wrap gap-1.5">
-                  {filteredSuggestions.slice(0, 6).map((m) => (
+                  {filteredSuggestions.map((s) => (
                     <button
-                      key={m.id}
+                      key={s.medicine.id}
                       type="button"
-                      onClick={() => handleAddMedicine(m.name)}
-                      className="px-2.5 py-1 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 hover:border-teal-500 text-slate-700 dark:text-slate-300"
+                      onClick={() => handleQuickAddInventorySuggestion(s)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 hover:border-teal-500 text-slate-700 dark:text-slate-300"
                     >
-                      + {m.name}
+                      <span>+ {s.name}</span>
+                      <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                        {s.suggestedDosage}
+                      </span>
+                      <span
+                        className={`font-mono text-[10px] tabular-nums ${
+                          s.stockStatus === 'out_of_stock' || s.stockStatus === 'expired'
+                            ? 'text-red-600 dark:text-red-400'
+                            : s.stockStatus === 'low_stock' || s.stockStatus === 'expiring_soon'
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : 'text-emerald-600 dark:text-emerald-400'
+                        }`}
+                      >
+                        ({s.stockQty})
+                      </span>
                     </button>
                   ))}
                 </div>
@@ -708,6 +1144,38 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
                 </div>
               </div>
 
+              {/* Suitable Clinic Prescription Note */}
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="block text-sm font-medium" htmlFor="rx-note">
+                    {t.rxNoteLabel}
+                  </label>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {t.rxNoteQuickInsertLabel}
+                    </span>
+                    {CLINIC_RX_NOTE_PRESETS.map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => setRxNote(lang === 'mr' ? preset.textMr : preset.textEn)}
+                        className="px-2 py-0.5 text-[11px] font-medium rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 hover:border-teal-500 text-slate-700 dark:text-slate-300"
+                      >
+                        {lang === 'mr' ? preset.labelMr : preset.labelEn}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <textarea
+                  id="rx-note"
+                  rows={2}
+                  value={rxNote}
+                  onChange={(e) => setRxNote(e.target.value)}
+                  placeholder={t.rxNotePlaceholder}
+                  className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-teal-500"
+                />
+              </div>
+
               {/* Action Buttons */}
               <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-2">
@@ -720,13 +1188,15 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
                         diagnosis,
                         rxMedicines: [...rxMedicines],
                         advice,
+                        rxNote: rxNote.trim(),
                         followupDays: Number(followupDays) || 0,
+                        header: { ...resolvedHeader },
                       });
                       setShowRxPreview(true);
                     }}
                     className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
                   >
-                    <Printer className="w-3.5 h-3.5" />
+                    <Eye className="w-3.5 h-3.5" />
                     <span>{t.rxPreviewTitle}</span>
                   </button>
                   <button
@@ -767,11 +1237,26 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
 
       {/* Printable Prescription Preview Modal */}
       {showRxPreview && previewSnapshot?.patient && (
-        <div className="fixed inset-0 z-50 bg-slate-950/70 flex items-center justify-center p-4 overflow-y-auto">
-          <div className="max-w-2xl w-full bg-white text-slate-900 rounded-2xl p-6 sm:p-8 space-y-5 shadow-xl">
-            <div className="flex items-center justify-between no-print border-b border-slate-200 pb-3">
-              <h3 className="font-bold text-base">{t.rxPreviewTitle}</h3>
-              <div className="flex items-center gap-2">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="rx-preview-modal-title"
+          className="fixed inset-0 z-50 bg-slate-950/70 flex items-center justify-center p-4 overflow-y-auto"
+        >
+          <div className="max-w-2xl w-full bg-white text-slate-900 rounded-2xl p-6 sm:p-8 space-y-5 shadow-xl my-auto">
+            <div className="flex flex-wrap items-center justify-between gap-2 no-print border-b border-slate-200 pb-3">
+              <h3 id="rx-preview-modal-title" className="font-bold text-base">
+                {t.rxPreviewTitle}
+              </h3>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditInPreview((v) => !v)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 hover:bg-slate-100"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  <span>{editInPreview ? t.hideHeaderInPreviewBtn : t.editHeaderInPreviewBtn}</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => api.printCurrentPage()}
@@ -783,7 +1268,7 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
                 <button
                   type="button"
                   onClick={() =>
-                    api.savePrescriptionPdf(`Rx-${previewSnapshot.patient.full_name}-${getTodayIsoDate()}`)
+                    api.savePrescriptionPdf(`Rx-${previewSnapshot.patient.full_name}-${modalHeader.visitDate || getTodayIsoDate()}`)
                   }
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 hover:bg-slate-100"
                 >
@@ -793,7 +1278,10 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
                 <button
                   type="button"
                   aria-label={t.close}
-                  onClick={() => setShowRxPreview(false)}
+                  onClick={() => {
+                    setShowRxPreview(false);
+                    setEditInPreview(false);
+                  }}
                   className="p-1.5 rounded-lg hover:bg-slate-100"
                 >
                   <X className="w-4 h-4" />
@@ -801,28 +1289,120 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
               </div>
             </div>
 
+            {editInPreview && (
+              <div className="no-print grid grid-cols-1 sm:grid-cols-2 gap-2.5 p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs">
+                <div>
+                  <label className="block font-medium text-slate-600 mb-1" htmlFor="modal-hdr-clinic">
+                    {t.rxHeaderClinicNameLabel}
+                  </label>
+                  <input
+                    id="modal-hdr-clinic"
+                    type="text"
+                    value={modalHeader.clinicName}
+                    onChange={(e) => updateHeaderField('clinicName', e.target.value)}
+                    className="w-full px-2.5 py-1.5 rounded border border-slate-300 bg-white"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-600 mb-1" htmlFor="modal-hdr-doctor">
+                    {t.rxHeaderDoctorNameLabel}
+                  </label>
+                  <input
+                    id="modal-hdr-doctor"
+                    type="text"
+                    value={modalHeader.doctorName}
+                    onChange={(e) => updateHeaderField('doctorName', e.target.value)}
+                    className="w-full px-2.5 py-1.5 rounded border border-slate-300 bg-white"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-600 mb-1" htmlFor="modal-hdr-reg">
+                    {t.doctorRegNoLabel}
+                  </label>
+                  <input
+                    id="modal-hdr-reg"
+                    type="text"
+                    value={modalHeader.doctorRegNo}
+                    onChange={(e) => updateHeaderField('doctorRegNo', e.target.value)}
+                    className="w-full px-2.5 py-1.5 rounded border border-slate-300 bg-white"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-600 mb-1" htmlFor="modal-hdr-date">
+                    {t.rxDateFieldLabel}
+                  </label>
+                  <input
+                    id="modal-hdr-date"
+                    type="date"
+                    value={modalHeader.visitDate}
+                    onChange={(e) => updateHeaderField('visitDate', e.target.value)}
+                    className="w-full px-2.5 py-1.5 font-mono tabular-nums rounded border border-slate-300 bg-white"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block font-medium text-slate-600 mb-1" htmlFor="modal-hdr-extra">
+                    {t.rxHeaderExtraLabel}
+                  </label>
+                  <input
+                    id="modal-hdr-extra"
+                    type="text"
+                    value={modalHeader.extraDetails}
+                    placeholder={t.rxHeaderExtraPlaceholder}
+                    onChange={(e) => updateHeaderField('extraDetails', e.target.value)}
+                    className="w-full px-2.5 py-1.5 rounded border border-slate-300 bg-white"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block font-medium text-slate-600 mb-1" htmlFor="modal-hdr-footer-note">
+                    {t.rxFooterNoteLabel}
+                  </label>
+                  <input
+                    id="modal-hdr-footer-note"
+                    type="text"
+                    value={modalHeader.footerNote}
+                    placeholder={t.rxFooterNotePlaceholder}
+                    onChange={(e) => updateHeaderField('footerNote', e.target.value)}
+                    className="w-full px-2.5 py-1.5 rounded border border-slate-300 bg-white"
+                  />
+                </div>
+              </div>
+            )}
+
             {/* Letterhead */}
-            <div className="flex items-start justify-between border-b-2 border-teal-600 pb-4">
-              <div className="flex items-center gap-3">
+            <div
+              data-testid="rx-preview-letterhead"
+              className="flex items-start justify-between gap-4 border-b-2 border-teal-600 pb-4"
+            >
+              <div className="flex items-start gap-3">
                 {config?.logo_data_url && (
                   <img
                     src={config.logo_data_url}
-                    alt={clinicTitle}
-                    className="w-14 h-14 object-contain"
+                    alt={modalHeader.clinicName}
+                    className="w-14 h-14 object-contain shrink-0"
                   />
                 )}
                 <div>
-                  <h2 className="text-xl font-bold text-teal-800">{clinicTitle}</h2>
-                  <p className="text-sm font-medium text-slate-700">{doctorTitle}</p>
-                  <p className="text-xs text-slate-500">
-                    {config?.address} {config?.phone ? `· ${config.phone}` : ''}
+                  <h2 className="text-xl font-bold text-teal-800">{modalHeader.clinicName}</h2>
+                  <p className="text-sm font-medium text-slate-700">
+                    {modalHeader.doctorName}
+                    {modalHeader.doctorRegNo ? ` · ${modalHeader.doctorRegNo}` : ''}
                   </p>
+                  {(modalHeader.address || modalHeader.phone) && (
+                    <p className="text-xs text-slate-500">
+                      {modalHeader.address}
+                      {modalHeader.address && modalHeader.phone ? ' · ' : ''}
+                      {modalHeader.phone}
+                    </p>
+                  )}
+                  {modalHeader.extraDetails && (
+                    <p className="text-xs font-medium text-teal-700 mt-1">{modalHeader.extraDetails}</p>
+                  )}
                 </div>
               </div>
-              <div className="text-right text-xs text-slate-500">
+              <div className="text-right text-xs text-slate-500 shrink-0">
                 <div className="font-semibold text-slate-700">{t.rxLetterheadReg}</div>
-                <div className="tabular-nums mt-0.5">
-                  {t.rxDateLabel}: {getTodayIsoDate()}
+                <div className="tabular-nums mt-0.5 font-medium text-slate-700">
+                  {t.rxDateLabel}: {modalHeader.visitDate}
                 </div>
                 <div className="tabular-nums">
                   {t.rxTokenLabel}: #{previewSnapshot.patient.token_number}
@@ -889,19 +1469,61 @@ export default function DoctorConsult({ lang, config, api, queueState, onQueueCh
               </div>
             )}
 
-            <div className="pt-6 flex items-end justify-between text-xs text-slate-600 border-t border-slate-200">
-              <div>
-                {previewSnapshot.followupDays > 0 && (
-                  <span className="font-semibold">
-                    {t.followupDaysLabel}: {previewSnapshot.followupDays}
-                  </span>
-                )}
-              </div>
-              <div className="text-right">
-                <div className="font-bold text-slate-900">{doctorTitle}</div>
-                <div>{t.rxDoctorSignature}</div>
-              </div>
-            </div>
+            {(() => {
+              const noteDisplay = resolvePrescriptionNoteDisplay({
+                visitNote: previewSnapshot.rxNote,
+                clinicFooterNote: modalHeader.footerNote,
+                lang,
+                useDefaultFallback: true,
+              });
+              return (
+                <>
+                  {noteDisplay.primaryNote && (
+                    <div
+                      data-testid="rx-preview-note"
+                      className="rounded-lg bg-slate-50 border border-slate-200 px-3.5 py-2.5 text-xs text-slate-700 space-y-1"
+                    >
+                      <div className="font-semibold text-slate-800">{t.rxNotePreviewHeading}</div>
+                      <p className="leading-relaxed">{noteDisplay.primaryNote}</p>
+                      {noteDisplay.clinicDisclaimer && (
+                        <p className="text-[11px] text-slate-500 pt-0.5 border-t border-slate-200">
+                          {noteDisplay.clinicDisclaimer}
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="pt-5 flex items-end justify-between gap-4 text-xs text-slate-600 border-t border-slate-200">
+                    <div>
+                      {previewSnapshot.followupDays > 0 && (
+                        <span className="font-semibold text-slate-800">
+                          {t.followupDaysLabel}: {previewSnapshot.followupDays}
+                        </span>
+                      )}
+                    </div>
+                    <div data-testid="rx-preview-signature" className="text-right ml-auto">
+                      {modalHeader.signatureDataUrl ? (
+                        <img
+                          src={modalHeader.signatureDataUrl}
+                          alt={t.rxDoctorSignature}
+                          data-testid="rx-preview-signature-img"
+                          className="h-12 max-w-[190px] object-contain ml-auto mb-1"
+                        />
+                      ) : (
+                        <div className="w-36 border-b border-slate-400 ml-auto mb-2 h-6" />
+                      )}
+                      <div className="font-bold text-slate-900">{modalHeader.doctorName}</div>
+                      {modalHeader.doctorRegNo && (
+                        <div className="text-[11px] text-slate-500">{modalHeader.doctorRegNo}</div>
+                      )}
+                      <div className="text-[11px] text-slate-500">
+                        {modalHeader.signatureDataUrl ? t.rxSignedLabel : t.rxDoctorSignature}
+                      </div>
+                    </div>
+                  </div>
+                </>
+              );
+            })()}
           </div>
         </div>
       )}

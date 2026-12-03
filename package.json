@@ -19,6 +19,7 @@
     "dist:win:zip": "node scripts/deploy-win.mjs --ensure-icons-only && npm run build && electron-builder --win zip --x64 --publish never",
     "dist:linux": "node scripts/deploy-win.mjs --ensure-icons-only && npm run build && electron-builder --linux AppImage --publish never",
     "deploy:win": "node scripts/deploy-win.mjs",
+    "reset-owner-pin": "node scripts/reset-owner-pin.mjs",
     "clean": "node -e \"const fs=require('fs');fs.rmSync('dist',{recursive:true,force:true});fs.rmSync('dist-electron',{recursive:true,force:true});\"",
     "lint": "tsc --noEmit"
   },

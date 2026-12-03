@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { History, AlertTriangle, Activity, ClipboardCopy, Calendar } from 'lucide-react';
+import { History, AlertTriangle, Activity, ClipboardCopy, Calendar, Eye } from 'lucide-react';
 import { translations } from '../i18n/translations';
 import { parseMedicinesJson } from '../utils/clinicLogic';
 
@@ -11,6 +11,7 @@ export default function PatientMedicalHistory({
   onSelectPatient,
   refreshKey = 0,
   onLoadVisitMeds,
+  onPreviewVisit,
   allowPatientSwitch = true,
   maxHeightClass = 'max-h-[420px]',
 }) {
@@ -257,6 +258,26 @@ export default function PatientMedicalHistory({
                       <div className="text-[11px] text-slate-600 dark:text-slate-400">
                         <span className="font-medium">{t.adviceLabel}: </span>
                         <span>{v.advice}</span>
+                      </div>
+                    )}
+
+                    {v.rx_note && (
+                      <div className="text-[11px] text-teal-800 dark:text-teal-300">
+                        <span className="font-medium">{t.rxNotePreviewHeading}: </span>
+                        <span>{v.rx_note}</span>
+                      </div>
+                    )}
+
+                    {onPreviewVisit && (v.diagnosis || meds.length > 0) && (
+                      <div className="pt-1 flex justify-end">
+                        <button
+                          type="button"
+                          onClick={() => onPreviewVisit(v, resolvedProfile, meds)}
+                          className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded-md border border-teal-200 dark:border-teal-800 bg-teal-50 dark:bg-teal-950/40 text-teal-700 dark:text-teal-300 hover:bg-teal-100 dark:hover:bg-teal-900/50"
+                        >
+                          <Eye className="w-3 h-3" />
+                          <span>{t.previewVisitRxBtn}</span>
+                        </button>
                       </div>
                     )}
                   </div>
