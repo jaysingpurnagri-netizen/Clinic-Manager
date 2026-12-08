@@ -266,6 +266,7 @@ export function isSyncServerActive() {
 async function apiFetch(url, options = {}) {
   const headers = {
     'Content-Type': 'application/json',
+    'X-Requested-With': 'ClinicManagerSPA',
     ...(options.headers || {}),
   };
   if (authToken) {
@@ -276,7 +277,11 @@ async function apiFetch(url, options = {}) {
     headers['X-Clinic-Device'] = devCred;
   }
   try {
-    const res = await fetch(url, { ...options, headers });
+    const res = await fetch(url, {
+      ...options,
+      credentials: options.credentials || 'same-origin',
+      headers,
+    });
     const rawText = await res.text();
     let data = null;
     if (rawText) {
@@ -286,7 +291,11 @@ async function apiFetch(url, options = {}) {
         data = null;
       }
     }
-    if (res.status === 401 && !url.endsWith('/api/auth/login') && !url.endsWith('/api/auth/change-pin')) {
+    const isAuthProbe =
+      url.endsWith('/api/auth/login') ||
+      url.endsWith('/api/auth/change-pin') ||
+      url.endsWith('/api/auth/session');
+    if (res.status === 401 && !isAuthProbe) {
       authToken = null;
       unauthorizedListeners.forEach((cb) => cb());
     }
@@ -382,6 +391,17 @@ export const serverClinicAPI = {
     }
     return res;
   },
+  async getSession() {
+    const res = await apiFetch('/api/auth/session');
+    if (res?.ok && res.user) {
+      if (res.token) setAuthToken(res.token);
+      return res;
+    }
+    if (authToken) {
+      setAuthToken(null);
+    }
+    return { ok: false, authenticated: false, user: null };
+  },
   async verifyPin(pin) {
     const res = await apiFetch('/api/auth/login', {
       method: 'POST',
@@ -393,22 +413,30 @@ export const serverClinicAPI = {
     return res;
   },
   async changeOwnPin(currentPin, newPin) {
-    return apiFetch('/api/auth/change-pin', {
+    const res = await apiFetch('/api/auth/change-pin', {
       method: 'POST',
       body: JSON.stringify({ currentPin, newPin }),
     });
+    if (res?.ok && res.token) {
+      setAuthToken(res.token);
+    }
+    return res;
   },
-  signOut() {
+  async signOut() {
     const tokenToRevoke = authToken;
     setAuthToken(null);
-    if (tokenToRevoke) {
-      fetch('/api/auth/logout', {
+    try {
+      await fetch('/api/auth/logout', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${tokenToRevoke}`,
+          'X-Requested-With': 'ClinicManagerSPA',
+          ...(tokenToRevoke ? { Authorization: `Bearer ${tokenToRevoke}` } : {}),
         },
-      }).catch(() => {});
+      });
+    } catch {
+      // ignore network failure during logout cleanup
     }
   },
   async createPairingCode(label, deviceType = 'PC') {

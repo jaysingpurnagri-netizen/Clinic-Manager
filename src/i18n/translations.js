@@ -547,6 +547,8 @@ export const translations = {
     migrationWarningsTitle: 'Database Migration Notices',
     retryCooldownPrefix: 'Please wait',
     secondsUnit: 's',
+    invalidCurrentPinError: 'Current PIN did not match. Please re-enter it carefully.',
+    networkLoginError: 'Unable to reach clinic server. Please check connection and try again.',
   },
 
   mr: {
@@ -1097,5 +1099,7 @@ export const translations = {
     migrationWarningsTitle: 'डेटाबेस स्थलांतरण सूचना',
     retryCooldownPrefix: 'कृपया थांबा',
     secondsUnit: 'से.',
+    invalidCurrentPinError: 'सध्याचा पिन जुळला नाही. कृपया तपासून पुन्हा टाका.',
+    networkLoginError: 'क्लिनिक सर्व्हरशी संपर्क होऊ शकला नाही. कृपया कनेक्शन तपासा आणि पुन्हा प्रयत्न करा.',
   },
 };

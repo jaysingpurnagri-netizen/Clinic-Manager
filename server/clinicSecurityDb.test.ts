@@ -720,3 +720,186 @@ test('loadOrCreateKeystore creates portable v2 keystore and auto-upgrades legacy
   assert.equal(recovered.mode, 'node_keystore_portable');
   assert.equal(recovered.dek.length, 32);
 });
+
+test('electron/main.js and server.ts only import defined helpers from server modules', () => {
+  const biz = require('./clinicBusinessLogic.cjs');
+  const tls = require('./clinicTls.cjs');
+  const modules: Record<string, Record<string, any>> = {
+    'clinicLanServer.cjs': lan,
+    'clinicSecurityDb.cjs': sec,
+    'clinicBusinessLogic.cjs': biz,
+    'clinicTls.cjs': tls,
+  };
+
+  for (const fileRel of ['electron/main.js', 'server.ts']) {
+    const src = fs.readFileSync(path.resolve(process.cwd(), fileRel), 'utf8');
+    const regex = /const\s*\{([^}]+)\}\s*=\s*require\(['"](?:\.\.\/|\.\/)server\/([^'"]+)['"]\)/g;
+    let match: RegExpExecArray | null;
+    let count = 0;
+    while ((match = regex.exec(src)) !== null) {
+      count += 1;
+      const modName = match[2];
+      const mod = modules[modName];
+      assert.ok(mod, `Expected module map for ${modName}`);
+      const names = match[1]
+        .split(',')
+        .map((part) => part.trim().split(':')[0].trim())
+        .filter(Boolean);
+      for (const name of names) {
+        assert.notEqual(mod[name], undefined, `${fileRel} imports undefined "${name}" from ${modName}`);
+      }
+    }
+    assert.ok(count > 0, `Expected require imports in ${fileRel}`);
+  }
+});
+
+test('Auth session persistence (HttpOnly cookie), must_change_pin gating, CSRF guard, and hosted-preview login', async (t) => {
+  const SQL = await getSqlEngine();
+  const dir = makeTempDir(t, 'clinic-auth-sess-');
+  const ctx = createMemAdapter(SQL, dir, 'clinic.db', true);
+
+  const app = express();
+  const httpServer = http.createServer(app);
+  t.after(async () => {
+    await new Promise<void>((resolve) => {
+      httpServer.closeAllConnections?.();
+      httpServer.close(() => resolve());
+    });
+  });
+
+  lan.attachClinicSyncServer(
+    app,
+    httpServer,
+    {
+      queryAll: (sql: string, params?: any[]) => ctx.adapter.queryAll(sql, params),
+      queryOne: (sql: string, params?: any[]) => ctx.adapter.queryOne(sql, params),
+      execSql: (sql: string, params?: any[]) => ctx.adapter.execSql(sql, params),
+      runInTransaction: (fn: () => any) => ctx.adapter.runInTransaction(fn),
+      exportDbBytes: () => Buffer.from(ctx.getDb().export()),
+      exportEncryptedBackupBytes: (pass?: string) => ctx.adapter.exportEncryptedBackupBytes(pass),
+      restoreFromBuffer: (buf: Buffer, pass?: string) => ctx.adapter.restoreFromBuffer(SQL, buf, pass),
+      replaceDbBytes: () => {},
+      getDataInfo: () => ({ mode: 'production', dbPath: ctx.dbPath }),
+      port: 0,
+      isElectron: false,
+    },
+    {
+      sessionSecret: ctx.keystore!.sessionSecret,
+      isProduction: true,
+      isHostedPreview: true,
+      getAppMode: () => 'production',
+      switchAppMode: async () => ({ ok: true, mode: 'production' }),
+    }
+  );
+
+  await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', () => resolve()));
+  const addr = httpServer.address() as any;
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  // 1. Setup Owner and verify Set-Cookie + /api/auth/session restoration
+  const setupResp = await fetch(`${baseUrl}/api/auth/setup`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Forwarded-Proto': 'https' },
+    body: JSON.stringify({
+      clinic_name_en: 'Session Clinic',
+      doctor_name_en: 'Dr. Session',
+      owner_name: 'Owner',
+      owner_pin: '592841',
+    }),
+  });
+  assert.equal(setupResp.status, 200);
+  const setupCookieHeader = setupResp.headers.get('set-cookie') || '';
+  assert.ok(setupCookieHeader.includes('clinic_session='));
+  assert.ok(setupCookieHeader.includes('HttpOnly'));
+  assert.ok(setupCookieHeader.includes('SameSite=None'));
+  assert.ok(setupCookieHeader.includes('Partitioned'));
+  const cookiePair = setupCookieHeader.split(';')[0];
+
+  // Restoring session with HttpOnly cookie restores user + token
+  const restored = await fetch(`${baseUrl}/api/auth/session`, {
+    headers: { Cookie: cookiePair },
+  }).then((r) => r.json());
+  assert.equal(restored.ok, true);
+  assert.equal(restored.authenticated, true);
+  assert.equal(restored.user.role, 'OWNER');
+  assert.ok(restored.token);
+
+  // Cookie-authenticated mutation without X-Requested-With / Origin is blocked by CSRF guard
+  const csrfBlocked = await fetch(`${baseUrl}/api/queue/issue`, {
+    method: 'POST',
+    headers: { Cookie: cookiePair, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mobile: '9876543210', full_name: 'Test' }),
+  });
+  assert.equal(csrfBlocked.status, 403);
+  const csrfJson = await csrfBlocked.json();
+  assert.equal(csrfJson.error, 'CSRF_CHECK_FAILED');
+
+  // 2. Seed a staff user with must_change_pin=1 and verify gating until PIN rotation
+  ctx.adapter.execSql(
+    "INSERT INTO staff (name, role, pin, pin_algo, must_change_pin) VALUES ('Legacy Nurse', 'RECEPTION', ?, 'scrypt_v2', 1)",
+    [sec.hashPin('719352')]
+  );
+  const nurseLoginRes = await fetch(`${baseUrl}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pin: '719352' }),
+  });
+  assert.equal(nurseLoginRes.status, 200);
+  const nurseCookie = (nurseLoginRes.headers.get('set-cookie') || '').split(';')[0];
+  const nurseLogin = await nurseLoginRes.json();
+  assert.equal(nurseLogin.ok, true);
+  assert.equal(nurseLogin.user.must_change_pin, true);
+
+  // Access to clinical routes is blocked with 403 PIN_CHANGE_REQUIRED before rotating PIN
+  const gatedRes = await fetch(`${baseUrl}/api/patients`, {
+    headers: { Authorization: `Bearer ${nurseLogin.token}` },
+  });
+  assert.equal(gatedRes.status, 403);
+  assert.equal((await gatedRes.json()).error, 'PIN_CHANGE_REQUIRED');
+
+  // Complete forced PIN rotation via /api/auth/change-pin
+  const rotatedRes = await fetch(`${baseUrl}/api/auth/change-pin`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'ClinicManagerSPA',
+      Cookie: nurseCookie,
+    },
+    body: JSON.stringify({ currentPin: '719352', newPin: '846291' }),
+  });
+  assert.equal(rotatedRes.status, 200);
+  const rotatedJson = await rotatedRes.json();
+  assert.equal(rotatedJson.ok, true);
+  assert.equal(rotatedJson.user.must_change_pin, false);
+  assert.ok(rotatedJson.token);
+  assert.notEqual(rotatedJson.token, nurseLogin.token);
+
+  // Old token is revoked, new token succeeds
+  const oldTokenAttempt = await fetch(`${baseUrl}/api/patients`, {
+    headers: { Authorization: `Bearer ${nurseLogin.token}` },
+  });
+  assert.equal(oldTokenAttempt.status, 401);
+
+  const newTokenAttempt = await fetch(`${baseUrl}/api/patients`, {
+    headers: { Authorization: `Bearer ${rotatedJson.token}` },
+  });
+  assert.equal(newTokenAttempt.status, 200);
+
+  // 3. Logout revokes session & clears cookie
+  const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${rotatedJson.token}`,
+      'X-Requested-With': 'ClinicManagerSPA',
+    },
+  });
+  assert.equal(logoutRes.status, 200);
+  assert.ok((logoutRes.headers.get('set-cookie') || '').includes('Max-Age=0'));
+
+  const postLogoutCheck = await fetch(`${baseUrl}/api/auth/session`, {
+    headers: { Authorization: `Bearer ${rotatedJson.token}` },
+  }).then((r) => r.json());
+  assert.equal(postLogoutCheck.ok, false);
+  assert.equal(postLogoutCheck.authenticated, false);
+});
+

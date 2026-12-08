@@ -89,20 +89,44 @@ export default function App() {
     }
   }, [api]);
 
-  const refreshBootstrapAndData = useCallback(async () => {
-    const [boot, cfg, qState, netInfo] = await Promise.all([
-      api.getBootstrapState?.().catch(() => null),
-      api.getConfig?.(),
-      api.getQueueState?.(),
-      api?.isElectron ? api.getNetworkInfo?.() : Promise.resolve(null),
-    ]);
-    if (boot && !boot.error) setBootstrap(boot);
-    setConfig(cfg || boot?.config || null);
-    if (qState && !qState.error) setQueueState(qState);
-    else if (boot?.queueState) setQueueState(boot.queueState);
-    if (netInfo?.devices) setDeviceSummary(netInfo.devices);
-    return { boot, cfg };
-  }, [api]);
+  const defaultTabForRole = useCallback((role) => {
+    if (role === 'DOCTOR') return 'consult';
+    if (role === 'PHARMACY') return 'pharmacy';
+    return 'reception';
+  }, []);
+
+  const refreshBootstrapAndData = useCallback(
+    async ({ restoreSession = false } = {}) => {
+      const boot = await api.getBootstrapState?.().catch(() => null);
+      if (boot && !boot.error) setBootstrap(boot);
+
+      let restoredUser = null;
+      if (restoreSession && typeof api.getSession === 'function') {
+        const sess = await api.getSession().catch(() => null);
+        if (sess?.ok && sess.user) {
+          restoredUser = sess.user;
+        }
+      }
+
+      const [cfg, qState, netInfo] = await Promise.all([
+        api.getConfig?.(),
+        api.getQueueState?.(),
+        api?.isElectron ? api.getNetworkInfo?.() : Promise.resolve(null),
+      ]);
+      setConfig(cfg || boot?.config || null);
+      if (qState && !qState.error) setQueueState(qState);
+      else if (boot?.queueState) setQueueState(boot.queueState);
+      if (netInfo?.devices) setDeviceSummary(netInfo.devices);
+      return { boot, cfg, restoredUser };
+    },
+    [api]
+  );
+
+  const handleSignOut = useCallback(async () => {
+    await api.signOut?.();
+    setCurrentUser(null);
+    await refreshBootstrapAndData();
+  }, [api, refreshBootstrapAndData]);
 
   const handleSwitchMode = useCallback(
     async (targetMode) => {
@@ -127,7 +151,7 @@ export default function App() {
     let mounted = true;
     (async () => {
       try {
-        let { boot, cfg } = await refreshBootstrapAndData();
+        let { boot, cfg, restoredUser } = await refreshBootstrapAndData({ restoreSession: true });
         if (!mounted) return;
         if (
           demoParam &&
@@ -139,12 +163,17 @@ export default function App() {
           const switched = await api.setAppMode('demo');
           if (switched?.ok && mounted) {
             setCurrentUser(null);
+            restoredUser = null;
             const refreshed = await refreshBootstrapAndData();
             boot = refreshed.boot;
             cfg = refreshed.cfg;
           }
         }
         if (!mounted) return;
+        if (restoredUser) {
+          setCurrentUser(restoredUser);
+          setActiveTab(defaultTabForRole(restoredUser.role));
+        }
         const shouldOpenSetup =
           setupParam ||
           ((Boolean(boot?.isFirstRun) || cfg?.is_setup_complete === 0) &&
@@ -180,7 +209,7 @@ export default function App() {
       unsubDevices?.();
       unsubUnauthorized?.();
     };
-  }, [api, isTvMode, liveTokenParam, setupParam, demoParam, isInstallMode, refreshBootstrapAndData]);
+  }, [api, isTvMode, liveTokenParam, setupParam, demoParam, isInstallMode, refreshBootstrapAndData, defaultTabForRole]);
 
   const toggleLang = () => setLang((prev) => (prev === 'en' ? 'mr' : 'en'));
   const toggleDark = () => setDarkMode((prev) => !prev);
@@ -264,6 +293,7 @@ export default function App() {
             setShowSetup(false);
             if (savedCfg?.user) {
               setCurrentUser(savedCfg.user);
+              setActiveTab(defaultTabForRole(savedCfg.user.role));
             }
             const boot = await api.getBootstrapState?.().catch(() => null);
             if (boot && !boot.error) setBootstrap(boot);
@@ -293,6 +323,8 @@ export default function App() {
           onOpenDevices={() => setShowDevices(true)}
           onSwitchMode={handleSwitchMode}
           onRefreshBootstrap={refreshBootstrapAndData}
+          onSignOut={handleSignOut}
+          pendingUser={currentUser?.must_change_pin ? currentUser : null}
           showToast={showToast}
           onLoginSuccess={(user) => {
             setCurrentUser(user);
@@ -303,9 +335,7 @@ export default function App() {
             api.getNetworkInfo?.().then((netInfo) => {
               if (netInfo?.devices) setDeviceSummary(netInfo.devices);
             }).catch(() => {});
-            if (user.role === 'DOCTOR') setActiveTab('consult');
-            else if (user.role === 'PHARMACY') setActiveTab('pharmacy');
-            else setActiveTab('reception');
+            setActiveTab(defaultTabForRole(user.role));
           }}
         />
         <ConnectedDevicesModal
@@ -444,10 +474,7 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => {
-                api.signOut?.();
-                setCurrentUser(null);
-              }}
+              onClick={handleSignOut}
               aria-label={t.signOut}
               title={t.signOut}
               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 whitespace-nowrap"

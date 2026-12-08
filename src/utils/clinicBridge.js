@@ -42,6 +42,7 @@ let dbInstance = null;
 let SQLRef = null;
 let channel = null;
 const browserLoginFailures = { count: 0, lockedUntil: 0 };
+let browserSessionUser = null;
 
 const queueListeners = new Set();
 const configListeners = new Set();
@@ -796,14 +797,48 @@ const browserClinicAPI = {
     if (!String(matched.pin || '').startsWith('sha256$')) {
       execSql('UPDATE staff SET pin = ? WHERE id = ?', [hashBrowserPin(cleanPin), matched.id]);
     }
-    return { ok: true, user: { id: matched.id, name: matched.name, role: matched.role } };
+    const userObj = {
+      id: matched.id,
+      name: matched.name,
+      role: matched.role,
+      must_change_pin: Number(matched.must_change_pin) === 1,
+    };
+    browserSessionUser = userObj;
+    return { ok: true, user: userObj };
+  },
+  async getSession() {
+    await ensureBrowserDb();
+    if (!browserSessionUser) return { ok: false, authenticated: false, user: null };
+    return { ok: true, authenticated: true, user: browserSessionUser };
   },
   async getStaff() {
     await ensureBrowserDb();
     return queryAll('SELECT id, name, role, COALESCE(must_change_pin, 0) AS must_change_pin, created_at FROM staff ORDER BY id ASC');
   },
-  async changeOwnPin() {
-    return { ok: true };
+  async changeOwnPin(currentPin, newPin) {
+    await ensureBrowserDb();
+    const check = validateNewStaffPin(newPin);
+    if (!check.ok) {
+      return { ok: false, error: check.error || 'PIN_TOO_WEAK' };
+    }
+    const cleanCurrent = String(currentPin || '').trim();
+    const rows = queryAll('SELECT id, name, role, pin FROM staff');
+    const target = browserSessionUser
+      ? rows.find((r) => r.id === browserSessionUser.id && verifyBrowserPin(cleanCurrent, r.pin))
+      : rows.find((r) => verifyBrowserPin(cleanCurrent, r.pin));
+    if (!target) {
+      return { ok: false, error: 'INVALID_CURRENT_PIN' };
+    }
+    if (verifyBrowserPin(check.pin, target.pin)) {
+      return { ok: false, error: 'PIN_MUST_DIFFER' };
+    }
+    if (rows.some((r) => r.id !== target.id && verifyBrowserPin(check.pin, r.pin))) {
+      return { ok: false, error: 'DUPLICATE_PIN' };
+    }
+    execSql('UPDATE staff SET pin = ?, must_change_pin = 0 WHERE id = ?', [hashBrowserPin(check.pin), target.id]);
+    const updatedUser = { id: target.id, name: target.name, role: target.role, must_change_pin: false };
+    browserSessionUser = updatedUser;
+    return { ok: true, user: updatedUser };
   },
   async createPairingCode() {
     return { ok: false, error: 'SERVER_REQUIRED' };
@@ -1698,7 +1733,10 @@ const browserClinicAPI = {
   async announceTv() {
     return { ok: false };
   },
-  signOut() {},
+  async signOut() {
+    browserSessionUser = null;
+    return { ok: true };
+  },
   async printCurrentPage() {
     window.print();
     return { ok: true };
@@ -1726,7 +1764,6 @@ export function getClinicAPI() {
 
   if (typeof window !== 'undefined' && window.clinicAPI) {
     const electronApi = window.clinicAPI;
-    connectSyncWebSocket('http://127.0.0.1:4545');
     cachedUnifiedApi = {
       ...electronApi,
       signOut: () => electronApi.signOut?.(),
@@ -1745,6 +1782,7 @@ export function getClinicAPI() {
 
   const asyncMethods = [
     'getBootstrapState',
+    'getSession',
     'setAppMode',
     'getConfig',
     'saveConfig',
@@ -1800,8 +1838,9 @@ export function getClinicAPI() {
 
   const gateway = {
     isElectron: false,
-    signOut() {
-      serverClinicAPI.signOut();
+    async signOut() {
+      await serverClinicAPI.signOut();
+      await browserClinicAPI.signOut();
     },
     getLastBootstrap() {
       return serverClinicAPI.getLastBootstrap();

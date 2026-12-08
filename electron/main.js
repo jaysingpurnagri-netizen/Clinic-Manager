@@ -16,7 +16,6 @@ const {
   getLanUrls,
   hashPin,
   hasRequiredSqliteTables,
-  isLegacyDefaultHash,
   isValidInstallationCode,
   isValidIsoDate,
   isValidLogoDataUrl,
@@ -35,8 +34,8 @@ const {
   createDatabaseAdapter,
   createEncryptedBackupBuffer,
   decryptDbBuffer,
-  formatLocalIsoDate,
   getTodayIsoDate,
+  isLegacyDefaultHash,
   loadOrCreateKeystore,
   pruneBackups,
   recordPinFailure,
@@ -753,6 +752,26 @@ function registerIpcHandlers() {
     return { ok: true };
   });
 
+  ipcMain.handle('clinic:getSession', (event) => {
+    if (!isFromMainWindow(event) || !activeElectronSession) {
+      return { ok: false, authenticated: false, user: null };
+    }
+    const liveStaff = queryOne('SELECT id, name, role, must_change_pin FROM staff WHERE id = ?', [
+      Number(activeElectronSession.id),
+    ]);
+    if (!liveStaff || liveStaff.role !== activeElectronSession.role) {
+      activeElectronSession = null;
+      return { ok: false, authenticated: false, user: null };
+    }
+    activeElectronSession = {
+      id: Number(liveStaff.id),
+      name: String(liveStaff.name),
+      role: String(liveStaff.role),
+      must_change_pin: Number(liveStaff.must_change_pin) === 1,
+    };
+    return { ok: true, authenticated: true, user: activeElectronSession };
+  });
+
   ipcMain.handle('clinic:setAppMode', async (event, mode) => {
     if (!isFromMainWindow(event)) return { ok: false, error: 'FORBIDDEN' };
     const nextMode = mode === 'demo' ? 'demo' : 'production';
@@ -1272,7 +1291,7 @@ function registerIpcHandlers() {
     for (let i = 6; i >= 0; i -= 1) {
       const dt = new Date();
       dt.setDate(dt.getDate() - i);
-      const iso = formatLocalIsoDate(dt);
+      const iso = getTodayIsoDate(dt);
       const row = queryOne('SELECT COUNT(*) AS cnt FROM queue_tokens WHERE visit_date = ?', [iso]);
       const rev = queryOne(
         "SELECT COALESCE(SUM(total_amount), 0) AS total FROM bills WHERE bill_date = ? AND (voided_at IS NULL OR voided_at = '')",

@@ -446,11 +446,93 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     });
   }
 
-  function verifySessionToken(authHeader) {
-    if (!authHeader || typeof authHeader !== 'string') return null;
-    const match = authHeader.match(/^Bearer\s+([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/);
-    if (!match) return null;
-    const payload = verifySignedPayload(match[1]);
+  const SESSION_COOKIE_NAME = 'clinic_session';
+  const TOKEN_TTL_SECONDS = Math.floor(TOKEN_TTL_MS / 1000);
+
+  function parseCookieMap(cookieHeader) {
+    const out = {};
+    const raw = String(cookieHeader || '');
+    if (!raw) return out;
+    for (const part of raw.split(';')) {
+      const idx = part.indexOf('=');
+      if (idx <= 0) continue;
+      const k = part.slice(0, idx).trim();
+      const v = part.slice(idx + 1).trim();
+      if (!k) continue;
+      try {
+        out[k] = decodeURIComponent(v);
+      } catch {
+        out[k] = v;
+      }
+    }
+    return out;
+  }
+
+  function isSecureRequest(req) {
+    if (req?.secure) return true;
+    const forwardedProto = String(req?.headers?.['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    return forwardedProto === 'https';
+  }
+
+  function setSessionCookie(req, res, token) {
+    if (!res || typeof res.setHeader !== 'function' || !token) return;
+    const baseParts = [
+      `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+      'Path=/api',
+      'HttpOnly',
+      `Max-Age=${TOKEN_TTL_SECONDS}`,
+    ];
+    if (isSecureRequest(req)) {
+      baseParts.push('Secure', 'SameSite=None', 'Partitioned');
+    } else {
+      baseParts.push('SameSite=Lax');
+    }
+    res.setHeader('Set-Cookie', baseParts.join('; '));
+  }
+
+  function clearSessionCookie(req, res) {
+    if (!res || typeof res.setHeader !== 'function') return;
+    const baseParts = [
+      `${SESSION_COOKIE_NAME}=`,
+      'Path=/api',
+      'HttpOnly',
+      'Max-Age=0',
+    ];
+    if (isSecureRequest(req)) {
+      baseParts.push('Secure', 'SameSite=None', 'Partitioned');
+    } else {
+      baseParts.push('SameSite=Lax');
+    }
+    res.setHeader('Set-Cookie', baseParts.join('; '));
+  }
+
+  function extractTokenFromRequest(req) {
+    const authHeader = req?.headers?.authorization;
+    if (authHeader && typeof authHeader === 'string') {
+      const match = authHeader.match(/^Bearer\s+([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/);
+      if (match) return { token: match[1], source: 'bearer' };
+    }
+    const cookies = parseCookieMap(req?.headers?.cookie);
+    const cookieToken = cookies[SESSION_COOKIE_NAME];
+    if (cookieToken && /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(cookieToken)) {
+      return { token: cookieToken, source: 'cookie' };
+    }
+    return { token: null, source: null };
+  }
+
+  function verifySessionToken(reqOrHeader) {
+    let rawToken = null;
+    let source = 'bearer';
+    if (typeof reqOrHeader === 'string') {
+      const match = reqOrHeader.match(/^Bearer\s+([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/);
+      rawToken = match ? match[1] : null;
+    } else if (reqOrHeader && typeof reqOrHeader === 'object') {
+      const extracted = extractTokenFromRequest(reqOrHeader);
+      rawToken = extracted.token;
+      source = extracted.source || 'bearer';
+    }
+    if (!rawToken) return null;
+    const payload = verifySignedPayload(rawToken);
     if (!payload || payload.kind !== 'staff' || !payload.jti) return null;
     const now = Date.now();
     if (!payload.exp || payload.exp < now) return null;
@@ -491,6 +573,8 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
       deviceId: sess.device_id || '',
       jti: payload.jti,
       exp: Number(sess.expires_at),
+      token: rawToken,
+      authSource: source,
     };
   }
 
@@ -549,6 +633,7 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     }
     if (origin) {
       res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, X-Clinic-Device');
@@ -947,12 +1032,27 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
       .sort((a, b) => String(b.visit_date || '').localeCompare(String(a.visit_date || '')));
   }
 
-  function requireStaff(allowedRoles = null) {
+  function isSafeCookieMutation(req) {
+    const hasCustomHeader = Boolean(String(req.headers['x-requested-with'] || '').trim());
+    if (hasCustomHeader) return true;
+    const origin = req.headers.origin;
+    if (origin && isAllowedOrigin(origin, req, isElectron)) return true;
+    return false;
+  }
+
+  function requireStaff(allowedRoles = null, { allowDuringPinChange = false } = {}) {
     return (req, res, next) => {
-      const user = verifySessionToken(req.headers.authorization);
+      const user = verifySessionToken(req);
       if (!user) {
         logSecurityEvent('UNAUTHORIZED_API_ACCESS', { ip: getClientIp(req), method: req.method, path: req.path });
         return res.status(401).json({ ok: false, error: 'UNAUTHORIZED' });
+      }
+      if (user.authSource === 'cookie' && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) && !isSafeCookieMutation(req)) {
+        logSecurityEvent('CSRF_COOKIE_BLOCKED', { ip: getClientIp(req), method: req.method, path: req.path });
+        return res.status(403).json({ ok: false, error: 'CSRF_CHECK_FAILED' });
+      }
+      if (user.must_change_pin && !allowDuringPinChange) {
+        return res.status(403).json({ ok: false, error: 'PIN_CHANGE_REQUIRED' });
       }
       if (Array.isArray(allowedRoles) && !allowedRoles.includes(user.role)) {
         logSecurityEvent('FORBIDDEN_API_ACCESS', {
@@ -1001,15 +1101,24 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     res.json({ ok: true, mode: getAppMode() });
   });
 
+  function getRequestHostContext(req) {
+    const ip = getClientIp(req);
+    const isLoopback = isLoopbackIp(ip);
+    const isHostedPreview = Boolean(options.isHostedPreview ?? process.env.K_SERVICE);
+    return {
+      ip,
+      isLoopback,
+      isHostedPreview,
+      isHostAccess: isLoopback || isHostedPreview,
+    };
+  }
+
   // Minimal public bootstrap for TV (?tv=1), Patient QR (?token=N), Setup Wizard, and Staff Login screen
   app.get('/api/public/bootstrap', (req, res) => {
-    const ip = getClientIp(req);
+    const { isLoopback, isHostedPreview, isHostAccess } = getRequestHostContext(req);
     const cfgRow = getConfig(false);
     const ownerRow = queryOne("SELECT COUNT(*) AS cnt FROM staff WHERE role = 'OWNER'");
     const isFirstRun = !cfgRow || Number(cfgRow.is_setup_complete) === 0 || Number(ownerRow?.cnt || 0) === 0;
-    const isLoopback = isLoopbackIp(ip);
-    const isHostedPreview = Boolean(options.isHostedPreview ?? process.env.K_SERVICE);
-    const isHostAccess = isLoopback || isHostedPreview;
     const devCred = req.headers['x-clinic-device'];
     const isDevicePaired = isHostAccess || Boolean(verifyPairedDeviceCredential(devCred));
     const config = sanitizePublicConfig(cfgRow);
@@ -1079,20 +1188,25 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
       return res.status(501).json({ ok: false, error: 'MODE_SWITCH_NOT_SUPPORTED' });
     }
 
-    const ip = getClientIp(req);
-    const isLoopback = isLoopbackIp(ip);
-    const isHostedPreview = Boolean(options.isHostedPreview ?? process.env.K_SERVICE);
-    const isHostAccess = isLoopback || isHostedPreview;
+    const { isHostAccess } = getRequestHostContext(req);
     const currentMode = getAppMode();
     const ownerRow = queryOne("SELECT COUNT(*) AS cnt FROM staff WHERE role = 'OWNER'");
     const isFirstRun = Number(ownerRow?.cnt || 0) === 0;
-    const user = verifySessionToken(req.headers.authorization);
+    const user = verifySessionToken(req);
+    if (user?.authSource === 'cookie' && !isSafeCookieMutation(req)) {
+      return res.status(403).json({ ok: false, error: 'CSRF_CHECK_FAILED' });
+    }
 
     const canSwitchUnauthOnHost =
       isHostAccess && (isFirstRun || currentMode === 'demo' || targetMode === 'demo');
     if (!canSwitchUnauthOnHost && (!user || user.role !== 'OWNER')) {
       return res.status(403).json({ ok: false, error: 'OWNER_REQUIRED' });
     }
+
+    if (user?.jti) {
+      revokeSessionByJti(user.jti);
+    }
+    clearSessionCookie(req, res);
 
     const result = await options.switchAppMode(targetMode);
     if (!result || !result.ok) {
@@ -1103,9 +1217,30 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     return res.json({ ok: true, mode: getAppMode() });
   });
 
+  // Restore active verified session on page reload without storing tokens in localStorage
+  app.get('/api/auth/session', (req, res) => {
+    const user = verifySessionToken(req);
+    if (!user) {
+      if (parseCookieMap(req.headers.cookie)[SESSION_COOKIE_NAME]) {
+        clearSessionCookie(req, res);
+      }
+      return res.json({ ok: false, authenticated: false, user: null });
+    }
+    return res.json({
+      ok: true,
+      authenticated: true,
+      user: {
+        id: user.id,
+        name: user.name,
+        role: user.role,
+        must_change_pin: Boolean(user.must_change_pin),
+      },
+      token: user.token,
+    });
+  });
+
   app.post('/api/auth/login', (req, res) => {
-    const ip = getClientIp(req);
-    const isLoopback = isLoopbackIp(ip);
+    const { ip, isHostAccess } = getRequestHostContext(req);
     const lockKeys = [`ip:${ip}`, 'global'];
     const lockedSec = checkPinLockout(queryOne, lockKeys);
     if (lockedSec > 0) {
@@ -1115,7 +1250,7 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     }
 
     let pairedDevice = null;
-    if (!isLoopback) {
+    if (!isHostAccess) {
       pairedDevice = verifyPairedDeviceCredential(req.headers['x-clinic-device']);
       if (!pairedDevice) {
         logSecurityEvent('AUTH_DEVICE_NOT_PAIRED', { ip });
@@ -1174,6 +1309,7 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
       must_change_pin: mustChangePin,
     };
     const token = createStaffSession(matchedUser, pairedDevice ? pairedDevice.id : '');
+    setSessionCookie(req, res, token);
     recordSecurityAudit(execSql, 'AUTH_SUCCESS', {
       actorStaffId: matchedUser.id,
       actorRole: matchedUser.role,
@@ -1183,7 +1319,7 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     return res.json({ ok: true, user: matchedUser, token });
   });
 
-  app.post('/api/auth/change-pin', requireStaff(), sensitiveRateLimit, (req, res) => {
+  app.post('/api/auth/change-pin', requireStaff(null, { allowDuringPinChange: true }), sensitiveRateLimit, (req, res) => {
     const currentPin = String(req.body?.currentPin || '').trim();
     const newPinCheck = validateNewPin(req.body?.newPin);
     if (!newPinCheck.ok) {
@@ -1206,11 +1342,19 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
       "UPDATE staff SET pin = ?, pin_algo = 'scrypt_v2', must_change_pin = 0, updated_at = ? WHERE id = ?",
       [hashPin(newPinCheck.pin), new Date().toISOString(), selfRow.id]
     );
-    // Revoke other active sessions for this user
+    // Revoke all previous sessions for this user and issue a fresh rotated session
     execSql(
-      'UPDATE auth_sessions SET revoked_at = ? WHERE staff_id = ? AND jti != ? AND revoked_at = 0',
-      [Date.now(), selfRow.id, req.staffUser.jti]
+      'UPDATE auth_sessions SET revoked_at = ? WHERE staff_id = ? AND revoked_at = 0',
+      [Date.now(), selfRow.id]
     );
+    const updatedUser = {
+      id: Number(selfRow.id),
+      name: String(selfRow.name),
+      role: String(selfRow.role),
+      must_change_pin: false,
+    };
+    const nextToken = createStaffSession(updatedUser, req.staffUser.deviceId || '');
+    setSessionCookie(req, res, nextToken);
     recordSecurityAudit(execSql, 'STAFF_PIN_ROTATED', {
       actorStaffId: selfRow.id,
       actorRole: selfRow.role,
@@ -1219,17 +1363,16 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     });
     return res.json({
       ok: true,
-      user: {
-        id: Number(selfRow.id),
-        name: String(selfRow.name),
-        role: String(selfRow.role),
-        must_change_pin: false,
-      },
+      user: updatedUser,
+      token: nextToken,
     });
   });
 
   app.post('/api/auth/logout', (req, res) => {
-    const user = verifySessionToken(req.headers.authorization);
+    const user = verifySessionToken(req);
+    if (user?.authSource === 'cookie' && !isSafeCookieMutation(req)) {
+      return res.status(403).json({ ok: false, error: 'CSRF_CHECK_FAILED' });
+    }
     if (user && user.jti) {
       revokeSessionByJti(user.jti);
       for (const [, meta] of clientMeta.entries()) {
@@ -1245,12 +1388,12 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
         clientIp: getClientIp(req),
       });
     }
+    clearSessionCookie(req, res);
     return res.json({ ok: true });
   });
 
   app.post('/api/auth/setup', sensitiveRateLimit, (req, res) => {
-    const ip = getClientIp(req);
-    const isLoopback = isLoopbackIp(ip);
+    const { ip, isHostAccess } = getRequestHostContext(req);
     const currentCfg = getConfig(false);
     const ownerRow = queryOne("SELECT COUNT(*) AS cnt FROM staff WHERE role = 'OWNER'");
     const hasOwner = Number(ownerRow?.cnt || 0) > 0;
@@ -1259,12 +1402,15 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
 
     let signedInOwner = null;
     if (!isFirstRun) {
-      signedInOwner = verifySessionToken(req.headers.authorization);
+      signedInOwner = verifySessionToken(req);
+      if (signedInOwner?.authSource === 'cookie' && !isSafeCookieMutation(req)) {
+        return res.status(403).json({ ok: false, error: 'CSRF_CHECK_FAILED' });
+      }
       if (!signedInOwner || signedInOwner.role !== 'OWNER') {
         logSecurityEvent('FORBIDDEN_SETUP_ATTEMPT', { ip });
         return res.status(403).json({ ok: false, error: 'OWNER_REQUIRED' });
       }
-    } else if (!isLoopback) {
+    } else if (!isHostAccess) {
       const providedClaim = String(p.setup_claim_code || '').trim().toUpperCase();
       if (!providedClaim || providedClaim !== setupClaimToken) {
         logSecurityEvent('SETUP_CLAIM_CODE_INVALID', { ip });
@@ -1389,6 +1535,7 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     const fullCfg = getConfig(true);
     if (createdOwner) {
       const token = createStaffSession({ ...createdOwner, must_change_pin: false });
+      setSessionCookie(req, res, token);
       return res.json({
         ...fullCfg,
         user: { ...createdOwner, must_change_pin: false },
@@ -2326,6 +2473,7 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
       ensureRxTemplatesTable();
       emitQueueUpdated();
       emitConfigUpdated();
+      clearSessionCookie(req, res);
       recordSecurityAudit(execSql, 'DB_RESTORED', {
         actorStaffId: req.staffUser.id,
         actorRole: req.staffUser.role,

@@ -18,6 +18,8 @@ export default function StaffLoginGate({
   onSwitchMode,
   onRefreshBootstrap,
   onLoginSuccess,
+  onSignOut,
+  pendingUser,
   showToast,
 }) {
   const t = translations[lang] || translations.en;
@@ -37,8 +39,9 @@ export default function StaffLoginGate({
   const [pairingBusy, setPairingBusy] = useState(false);
 
   // Forced legacy PIN change state
-  const [pendingRotationUser, setPendingRotationUser] = useState(null);
+  const [pendingRotationUser, setPendingRotationUser] = useState(pendingUser || null);
   const [rotationCurrentPin, setRotationCurrentPin] = useState('');
+  const [needsCurrentPinInput, setNeedsCurrentPinInput] = useState(Boolean(pendingUser));
   const [newPin, setNewPin] = useState('');
   const [confirmNewPin, setConfirmNewPin] = useState('');
   const [rotationError, setRotationError] = useState('');
@@ -47,6 +50,29 @@ export default function StaffLoginGate({
   useEffect(() => {
     setPairingNeeded(Boolean(bootstrap?.requireDevicePairing && !bootstrap?.isDevicePaired));
   }, [bootstrap?.requireDevicePairing, bootstrap?.isDevicePaired]);
+
+  useEffect(() => {
+    setError('');
+    setPin('');
+  }, [bootstrap?.mode]);
+
+  useEffect(() => {
+    if (pendingUser?.must_change_pin) {
+      setPendingRotationUser((prev) => {
+        if (prev?.id === pendingUser.id) return prev;
+        setRotationCurrentPin('');
+        setNeedsCurrentPinInput(true);
+        setNewPin('');
+        setConfirmNewPin('');
+        setRotationError('');
+        return pendingUser;
+      });
+    } else if (pendingUser === null) {
+      setPendingRotationUser(null);
+      setRotationCurrentPin('');
+      setNeedsCurrentPinInput(false);
+    }
+  }, [pendingUser]);
 
   useEffect(() => {
     if (cooldownSeconds <= 0) return undefined;
@@ -82,15 +108,17 @@ export default function StaffLoginGate({
 
   const verifyAndLogin = async (targetPin) => {
     const cleanPin = String(targetPin).trim();
-    if (!cleanPin || cooldownSeconds > 0) return;
+    if (!cleanPin || cooldownSeconds > 0 || submitting) return;
     setSubmitting(true);
     setError('');
     try {
       const res = await api.verifyPin(cleanPin);
       if (res?.ok && res.user) {
+        setPin('');
         if (res.user.must_change_pin) {
           setPendingRotationUser(res.user);
           setRotationCurrentPin(cleanPin);
+          setNeedsCurrentPinInput(false);
           setNewPin('');
           setConfirmNewPin('');
           setRotationError('');
@@ -104,9 +132,13 @@ export default function StaffLoginGate({
         const waitSec = Math.max(10, Number(res.retryAfterSeconds) || 60);
         setCooldownSeconds(waitSec);
         setError(`${t.loginRateLimited} (${t.retryCooldownPrefix} ${waitSec}${t.secondsUnit})`);
+      } else if (res?.error === 'NETWORK_ERROR' || res?.error === 'SERVER_ERROR') {
+        setError(t.networkLoginError || t.genericSaveError);
       } else {
         setError(t.loginInvalidPin);
       }
+    } catch {
+      setError(t.genericSaveError);
     } finally {
       setSubmitting(false);
     }
@@ -133,13 +165,30 @@ export default function StaffLoginGate({
       } else {
         setError(t.invalidPairingCodeError);
       }
+    } catch {
+      setError(t.genericSaveError);
     } finally {
       setPairingBusy(false);
     }
   };
 
+  const handleCancelPinRotation = async () => {
+    setPendingRotationUser(null);
+    setRotationCurrentPin('');
+    setNeedsCurrentPinInput(false);
+    setNewPin('');
+    setConfirmNewPin('');
+    setRotationError('');
+    setPin('');
+    await onSignOut?.();
+  };
+
   const handleCompletePinRotation = async (e) => {
     e.preventDefault();
+    if (needsCurrentPinInput && !rotationCurrentPin.trim()) {
+      setRotationError(t.invalidCurrentPinError || t.loginInvalidPin);
+      return;
+    }
     const check = validateNewStaffPin(newPin);
     if (!check.ok) {
       setRotationError(check.error === 'PIN_TOO_TRIVIAL' ? t.pinTooTrivialError : t.pinTooWeakError);
@@ -152,13 +201,19 @@ export default function StaffLoginGate({
     setRotationBusy(true);
     setRotationError('');
     try {
-      const res = await api.changeOwnPin?.(rotationCurrentPin, newPin.trim());
+      const res = await api.changeOwnPin?.(rotationCurrentPin.trim(), newPin.trim());
       if (res?.ok) {
         const updatedUser = { ...(res.user || pendingRotationUser), must_change_pin: false };
         setPendingRotationUser(null);
+        setRotationCurrentPin('');
+        setNeedsCurrentPinInput(false);
         setPin('');
         showToast?.(t.pinUpdatedToast, 'success');
         onLoginSuccess(updatedUser);
+      } else if (res?.error === 'INVALID_CURRENT_PIN') {
+        setRotationError(t.invalidCurrentPinError || t.loginInvalidPin);
+      } else if (res?.error === 'RATE_LIMITED') {
+        setRotationError(t.loginRateLimited);
       } else if (res?.error === 'PIN_TOO_WEAK') {
         setRotationError(t.pinTooWeakError);
       } else if (res?.error === 'PIN_TOO_TRIVIAL') {
@@ -170,6 +225,8 @@ export default function StaffLoginGate({
       } else {
         setRotationError(t.genericSaveError);
       }
+    } catch {
+      setRotationError(t.genericSaveError);
     } finally {
       setRotationBusy(false);
     }
@@ -393,7 +450,10 @@ export default function StaffLoginGate({
                 <button
                   type="button"
                   aria-label="Backspace"
-                  onClick={() => setPin((p) => p.slice(0, -1))}
+                  onClick={() => {
+                    setPin((p) => p.slice(0, -1));
+                    setError('');
+                  }}
                   className="py-2.5 flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
                 >
                   <Delete className="w-4 h-4" />
@@ -448,6 +508,27 @@ export default function StaffLoginGate({
             </div>
 
             <div>
+              {needsCurrentPinInput && (
+                <div className="mb-3">
+                  <label htmlFor="rotation-current-pin" className="block text-xs font-medium mb-1">
+                    {t.currentPinLabel}
+                  </label>
+                  <input
+                    id="rotation-current-pin"
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={8}
+                    autoFocus
+                    value={rotationCurrentPin}
+                    onChange={(e) => {
+                      setRotationCurrentPin(e.target.value.replace(/\D/g, '').slice(0, 8));
+                      setRotationError('');
+                    }}
+                    placeholder={t.loginPinPlaceholder}
+                    className="w-full px-3 py-2 text-sm font-mono tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+                  />
+                </div>
+              )}
               <label htmlFor="rotation-new-pin" className="block text-xs font-medium mb-1">
                 {t.newPinLabel}
               </label>
@@ -456,7 +537,7 @@ export default function StaffLoginGate({
                 type="password"
                 inputMode="numeric"
                 maxLength={8}
-                autoFocus
+                autoFocus={!needsCurrentPinInput}
                 value={newPin}
                 onChange={(e) => {
                   setNewPin(e.target.value.replace(/\D/g, '').slice(0, 8));
@@ -492,13 +573,23 @@ export default function StaffLoginGate({
               </div>
             )}
 
-            <button
-              type="submit"
-              disabled={rotationBusy || !newPin || !confirmNewPin}
-              className="w-full py-2.5 px-4 text-sm font-semibold rounded-lg bg-teal-600 hover:bg-teal-700 text-white disabled:opacity-50"
-            >
-              {t.updatePinBtn}
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={rotationBusy}
+                onClick={handleCancelPinRotation}
+                className="px-3.5 py-2.5 text-sm font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+              >
+                {t.signOut}
+              </button>
+              <button
+                type="submit"
+                disabled={rotationBusy || !newPin || !confirmNewPin || (needsCurrentPinInput && !rotationCurrentPin)}
+                className="flex-1 py-2.5 px-4 text-sm font-semibold rounded-lg bg-teal-600 hover:bg-teal-700 text-white disabled:opacity-50"
+              >
+                {t.updatePinBtn}
+              </button>
+            </div>
           </form>
         </div>
       )}

@@ -6,6 +6,7 @@ contextBridge.exposeInMainWorld('clinicAPI', {
   getConfig: () => ipcRenderer.invoke('clinic:getConfig'),
   saveConfig: (payload) => ipcRenderer.invoke('clinic:saveConfig', payload),
   verifyPin: (pin) => ipcRenderer.invoke('clinic:verifyPin', pin),
+  getSession: () => ipcRenderer.invoke('clinic:getSession'),
   changeOwnPin: (currentPin, newPin) => ipcRenderer.invoke('clinic:changeOwnPin', { currentPin, newPin }),
   signOut: () => ipcRenderer.invoke('clinic:signOut'),
   setAppMode: (mode) => ipcRenderer.invoke('clinic:setAppMode', mode),
