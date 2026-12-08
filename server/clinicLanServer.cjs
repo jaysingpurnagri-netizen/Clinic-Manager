@@ -268,6 +268,22 @@ function isAllowedOrigin(origin, req, isElectron) {
   if (forwardedHost && parsedOrigin.host.toLowerCase() === forwardedHost.toLowerCase()) {
     return true;
   }
+
+  const kService = String(process.env.K_SERVICE || '').trim().toLowerCase();
+  const originHost = parsedOrigin.hostname.toLowerCase();
+  if (
+    kService &&
+    parsedOrigin.protocol === 'https:' &&
+    originHost.endsWith('.run.app') &&
+    (originHost === kService || originHost.startsWith(`${kService}-`))
+  ) {
+    return true;
+  }
+
+  const secFetchSite = String(req.headers?.['sec-fetch-site'] || '').trim().toLowerCase();
+  if (secFetchSite === 'same-origin') {
+    return true;
+  }
   return false;
 }
 
