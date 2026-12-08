@@ -992,8 +992,10 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     const ownerRow = queryOne("SELECT COUNT(*) AS cnt FROM staff WHERE role = 'OWNER'");
     const isFirstRun = !cfgRow || Number(cfgRow.is_setup_complete) === 0 || Number(ownerRow?.cnt || 0) === 0;
     const isLoopback = isLoopbackIp(ip);
+    const isHostedPreview = Boolean(options.isHostedPreview ?? process.env.K_SERVICE);
+    const isHostAccess = isLoopback || isHostedPreview;
     const devCred = req.headers['x-clinic-device'];
-    const isDevicePaired = isLoopback || Boolean(verifyPairedDeviceCredential(devCred));
+    const isDevicePaired = isHostAccess || Boolean(verifyPairedDeviceCredential(devCred));
     const config = sanitizePublicConfig(cfgRow);
     const queueState = sanitizeQueueForPublic(getQueueState());
 
@@ -1002,8 +1004,9 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
       mode: getAppMode(),
       isFirstRun,
       isLoopback,
-      requireSetupClaimCode: isFirstRun && !isLoopback,
-      requireDevicePairing: !isLoopback && !isDevicePaired,
+      isHostedPreview,
+      requireSetupClaimCode: isFirstRun && !isHostAccess,
+      requireDevicePairing: !isHostAccess && !isDevicePaired,
       isDevicePaired,
       tlsEnabled: Boolean(options.httpsServer),
       httpsPort: httpsPort || null,
@@ -1062,12 +1065,15 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
 
     const ip = getClientIp(req);
     const isLoopback = isLoopbackIp(ip);
+    const isHostedPreview = Boolean(options.isHostedPreview ?? process.env.K_SERVICE);
+    const isHostAccess = isLoopback || isHostedPreview;
     const currentMode = getAppMode();
     const ownerRow = queryOne("SELECT COUNT(*) AS cnt FROM staff WHERE role = 'OWNER'");
     const isFirstRun = Number(ownerRow?.cnt || 0) === 0;
     const user = verifySessionToken(req.headers.authorization);
 
-    const canSwitchUnauthOnHost = isLoopback && (isFirstRun || currentMode === 'demo');
+    const canSwitchUnauthOnHost =
+      isHostAccess && (isFirstRun || currentMode === 'demo' || targetMode === 'demo');
     if (!canSwitchUnauthOnHost && (!user || user.role !== 'OWNER')) {
       return res.status(403).json({ ok: false, error: 'OWNER_REQUIRED' });
     }

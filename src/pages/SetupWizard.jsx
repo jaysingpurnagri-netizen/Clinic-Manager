@@ -144,7 +144,7 @@ export default function SetupWizard({
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {needsOwnerEnrollment && bootstrap?.isLoopback && typeof onSwitchMode === 'function' && (
+            {needsOwnerEnrollment && (bootstrap?.isLoopback || bootstrap?.isHostedPreview) && typeof onSwitchMode === 'function' && (
               <button
                 type="button"
                 onClick={() => onSwitchMode('demo')}

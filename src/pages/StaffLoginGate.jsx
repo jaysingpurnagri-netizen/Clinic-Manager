@@ -203,7 +203,7 @@ export default function StaffLoginGate({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {bootstrap?.isLoopback && typeof onSwitchMode === 'function' && (bootstrap?.mode === 'demo' || bootstrap?.isFirstRun) && (
+          {(bootstrap?.isLoopback || bootstrap?.isHostedPreview) && typeof onSwitchMode === 'function' && bootstrap?.mode !== 'browser' && (
             <button
               type="button"
               onClick={() => onSwitchMode(bootstrap?.mode === 'demo' ? 'production' : 'demo')}
@@ -309,10 +309,26 @@ export default function StaffLoginGate({
             <p className="text-sm text-slate-600 dark:text-slate-400 mb-5">{t.loginSubtitle}</p>
 
             {bootstrap?.mode === 'demo' && (
-              <div className="mb-4 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200">
-                <div className="font-bold uppercase tracking-wide mb-1">{t.demoModeBannerTitle}</div>
-                <div className="font-mono">
-                  Owner: 810101 · Doctor: 820202 · Reception: 830303 · Pharmacy: 840404
+              <div className="mb-4 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200 space-y-2">
+                <div className="font-bold uppercase tracking-wide">{t.demoModeBannerTitle}</div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {[
+                    { label: t.roleOwner, pinCode: '810101' },
+                    { label: t.roleDoctor, pinCode: '820202' },
+                    { label: t.roleReception, pinCode: '830303' },
+                    { label: t.rolePharmacy, pinCode: '840404' },
+                  ].map((demoAccount) => (
+                    <button
+                      key={demoAccount.pinCode}
+                      type="button"
+                      disabled={submitting || cooldownSeconds > 0}
+                      onClick={() => verifyAndLogin(demoAccount.pinCode)}
+                      className="flex items-center justify-between gap-1 px-2.5 py-1.5 rounded-md border border-amber-300 dark:border-amber-700 bg-white/80 dark:bg-slate-900/80 hover:bg-amber-100 dark:hover:bg-amber-900/40 text-left font-medium transition-colors disabled:opacity-50"
+                    >
+                      <span className="truncate">{demoAccount.label}</span>
+                      <span className="font-mono text-[11px] opacity-80 shrink-0">{demoAccount.pinCode}</span>
+                    </button>
+                  ))}
                 </div>
               </div>
             )}

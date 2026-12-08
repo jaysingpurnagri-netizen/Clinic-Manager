@@ -57,6 +57,7 @@ export default function App() {
   const isTvMode = searchParams.get('tv') === '1';
   const liveTokenParam = searchParams.get('token');
   const setupParam = searchParams.get('setup') === '1';
+  const demoParam = searchParams.get('demo') === '1';
   const isInstallMode = searchParams.get('install') === '1' && !dismissedInstallPage;
 
   const t = translations[lang] || translations.en;
@@ -107,7 +108,10 @@ export default function App() {
     async (targetMode) => {
       const res = await api.setAppMode?.(targetMode);
       if (!res || res.error || res.ok === false) {
-        showToast(res?.error === 'FORBIDDEN' ? t.ownerRequiredError : t.genericSaveError, 'error');
+        showToast(
+          res?.error === 'FORBIDDEN' || res?.error === 'OWNER_REQUIRED' ? t.ownerRequiredError : t.genericSaveError,
+          'error'
+        );
         return;
       }
       setCurrentUser(null);
@@ -123,7 +127,23 @@ export default function App() {
     let mounted = true;
     (async () => {
       try {
-        const { boot, cfg } = await refreshBootstrapAndData();
+        let { boot, cfg } = await refreshBootstrapAndData();
+        if (!mounted) return;
+        if (
+          demoParam &&
+          boot?.mode !== 'demo' &&
+          boot?.mode !== 'browser' &&
+          (boot?.isLoopback || boot?.isHostedPreview) &&
+          typeof api.setAppMode === 'function'
+        ) {
+          const switched = await api.setAppMode('demo');
+          if (switched?.ok && mounted) {
+            setCurrentUser(null);
+            const refreshed = await refreshBootstrapAndData();
+            boot = refreshed.boot;
+            cfg = refreshed.cfg;
+          }
+        }
         if (!mounted) return;
         const shouldOpenSetup =
           setupParam ||
@@ -160,7 +180,7 @@ export default function App() {
       unsubDevices?.();
       unsubUnauthorized?.();
     };
-  }, [api, isTvMode, liveTokenParam, setupParam, isInstallMode, refreshBootstrapAndData]);
+  }, [api, isTvMode, liveTokenParam, setupParam, demoParam, isInstallMode, refreshBootstrapAndData]);
 
   const toggleLang = () => setLang((prev) => (prev === 'en' ? 'mr' : 'en'));
   const toggleDark = () => setDarkMode((prev) => !prev);

@@ -756,7 +756,7 @@ function registerIpcHandlers() {
   ipcMain.handle('clinic:setAppMode', async (event, mode) => {
     if (!isFromMainWindow(event)) return { ok: false, error: 'FORBIDDEN' };
     const nextMode = mode === 'demo' ? 'demo' : 'production';
-    const allowHostSwitch = isFirstRunState() || appMode === 'demo';
+    const allowHostSwitch = isFirstRunState() || appMode === 'demo' || nextMode === 'demo';
     if (!allowHostSwitch) {
       const auth = requireElectronRole(event, ['OWNER']);
       if (!auth.ok) return auth;
