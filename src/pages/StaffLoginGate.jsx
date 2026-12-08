@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { Lock, Languages, Sun, Moon, Stethoscope, Delete, KeyRound, ShieldCheck, X, Copy } from 'lucide-react';
+import { Lock, Languages, Sun, Moon, Stethoscope, Delete, KeyRound, ShieldCheck, X, Copy, Link2, FlaskConical } from 'lucide-react';
 import { translations } from '../i18n/translations';
+import { validateNewStaffPin } from '../utils/clinicLogic';
 import { PWAInstallButton } from '../components/PWAInstallButton';
 import { ConnectedDevicesButton } from '../components/ConnectedDevicesModal';
 
@@ -10,17 +11,50 @@ export default function StaffLoginGate({
   darkMode,
   onToggleDark,
   config,
+  bootstrap,
   api,
   deviceSummary,
   onOpenDevices,
+  onSwitchMode,
+  onRefreshBootstrap,
   onLoginSuccess,
+  showToast,
 }) {
   const t = translations[lang] || translations.en;
   const [pin, setPin] = useState('');
   const [error, setError] = useState('');
+  const [cooldownSeconds, setCooldownSeconds] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [showPinHelp, setShowPinHelp] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState('');
+
+  // LAN device pairing state
+  const [pairingNeeded, setPairingNeeded] = useState(
+    Boolean(bootstrap?.requireDevicePairing && !bootstrap?.isDevicePaired)
+  );
+  const [pairingCode, setPairingCode] = useState('');
+  const [deviceLabel, setDeviceLabel] = useState('');
+  const [pairingBusy, setPairingBusy] = useState(false);
+
+  // Forced legacy PIN change state
+  const [pendingRotationUser, setPendingRotationUser] = useState(null);
+  const [rotationCurrentPin, setRotationCurrentPin] = useState('');
+  const [newPin, setNewPin] = useState('');
+  const [confirmNewPin, setConfirmNewPin] = useState('');
+  const [rotationError, setRotationError] = useState('');
+  const [rotationBusy, setRotationBusy] = useState(false);
+
+  useEffect(() => {
+    setPairingNeeded(Boolean(bootstrap?.requireDevicePairing && !bootstrap?.isDevicePaired));
+  }, [bootstrap?.requireDevicePairing, bootstrap?.isDevicePaired]);
+
+  useEffect(() => {
+    if (cooldownSeconds <= 0) return undefined;
+    const timer = setInterval(() => {
+      setCooldownSeconds((s) => (s > 1 ? s - 1 : 0));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [cooldownSeconds]);
 
   useEffect(() => {
     if (!showPinHelp) return undefined;
@@ -48,15 +82,28 @@ export default function StaffLoginGate({
 
   const verifyAndLogin = async (targetPin) => {
     const cleanPin = String(targetPin).trim();
-    if (!cleanPin) return;
+    if (!cleanPin || cooldownSeconds > 0) return;
     setSubmitting(true);
     setError('');
     try {
       const res = await api.verifyPin(cleanPin);
       if (res?.ok && res.user) {
-        onLoginSuccess(res.user);
+        if (res.user.must_change_pin) {
+          setPendingRotationUser(res.user);
+          setRotationCurrentPin(cleanPin);
+          setNewPin('');
+          setConfirmNewPin('');
+          setRotationError('');
+        } else {
+          onLoginSuccess(res.user);
+        }
+      } else if (res?.error === 'DEVICE_PAIRING_REQUIRED') {
+        setPairingNeeded(true);
+        setError(t.pairingRequiredError);
       } else if (res?.error === 'RATE_LIMITED') {
-        setError(t.loginRateLimited);
+        const waitSec = Math.max(10, Number(res.retryAfterSeconds) || 60);
+        setCooldownSeconds(waitSec);
+        setError(`${t.loginRateLimited} (${t.retryCooldownPrefix} ${waitSec}${t.secondsUnit})`);
       } else {
         setError(t.loginInvalidPin);
       }
@@ -70,8 +117,66 @@ export default function StaffLoginGate({
     verifyAndLogin(pin);
   };
 
+  const handleRedeemPairing = async (e) => {
+    e.preventDefault();
+    const code = pairingCode.trim().toUpperCase();
+    if (!code) return;
+    setPairingBusy(true);
+    setError('');
+    try {
+      const res = await api.redeemPairingCode?.(code, deviceLabel.trim());
+      if (res?.ok) {
+        setPairingNeeded(false);
+        setPairingCode('');
+        showToast?.(t.devicePairedToast, 'success');
+        await onRefreshBootstrap?.();
+      } else {
+        setError(t.invalidPairingCodeError);
+      }
+    } finally {
+      setPairingBusy(false);
+    }
+  };
+
+  const handleCompletePinRotation = async (e) => {
+    e.preventDefault();
+    const check = validateNewStaffPin(newPin);
+    if (!check.ok) {
+      setRotationError(check.error === 'PIN_TOO_TRIVIAL' ? t.pinTooTrivialError : t.pinTooWeakError);
+      return;
+    }
+    if (newPin.trim() !== confirmNewPin.trim()) {
+      setRotationError(t.pinMismatchError);
+      return;
+    }
+    setRotationBusy(true);
+    setRotationError('');
+    try {
+      const res = await api.changeOwnPin?.(rotationCurrentPin, newPin.trim());
+      if (res?.ok) {
+        const updatedUser = { ...(res.user || pendingRotationUser), must_change_pin: false };
+        setPendingRotationUser(null);
+        setPin('');
+        showToast?.(t.pinUpdatedToast, 'success');
+        onLoginSuccess(updatedUser);
+      } else if (res?.error === 'PIN_TOO_WEAK') {
+        setRotationError(t.pinTooWeakError);
+      } else if (res?.error === 'PIN_TOO_TRIVIAL') {
+        setRotationError(t.pinTooTrivialError);
+      } else if (res?.error === 'PIN_MUST_DIFFER') {
+        setRotationError(t.pinMustDifferError);
+      } else if (res?.error === 'DUPLICATE_PIN') {
+        setRotationError(t.duplicatePinError);
+      } else {
+        setRotationError(t.genericSaveError);
+      }
+    } finally {
+      setRotationBusy(false);
+    }
+  };
+
   const appendDigit = (digit) => {
-    if (pin.length >= 6) return;
+    if (pin.length >= 8) return;
     const next = pin + digit;
     setPin(next);
     setError('');
@@ -79,7 +184,7 @@ export default function StaffLoginGate({
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col justify-between p-4 sm:p-6">
-      <div className="max-w-5xl w-full mx-auto flex items-center justify-between">
+      <div className="max-w-5xl w-full mx-auto flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2.5">
           {config?.logo_data_url ? (
             <img
@@ -97,7 +202,17 @@ export default function StaffLoginGate({
           </span>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {bootstrap?.isLoopback && typeof onSwitchMode === 'function' && (bootstrap?.mode === 'demo' || bootstrap?.isFirstRun) && (
+            <button
+              type="button"
+              onClick={() => onSwitchMode(bootstrap?.mode === 'demo' ? 'production' : 'demo')}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/50 whitespace-nowrap"
+            >
+              <FlaskConical className="w-3.5 h-3.5" />
+              <span>{bootstrap?.mode === 'demo' ? t.switchToProductionBtn : t.tryDemoModeBtn}</span>
+            </button>
+          )}
           {api?.isElectron && (
             <ConnectedDevicesButton lang={lang} deviceSummary={deviceSummary} onClick={onOpenDevices} />
           )}
@@ -122,102 +237,255 @@ export default function StaffLoginGate({
       </div>
 
       <div className="max-w-md w-full mx-auto my-8 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 sm:p-8">
-        <div className="flex items-center gap-3 mb-5">
-          <div className="w-10 h-10 rounded-lg bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-400 flex items-center justify-center">
-            <Lock className="w-5 h-5" />
-          </div>
-          <div>
-            <h1 className="text-xl font-bold">{t.loginTitle}</h1>
-            <p className="text-xs text-slate-500 dark:text-slate-400">{doctorTitle}</p>
-          </div>
-        </div>
-
-        <p className="text-sm text-slate-600 dark:text-slate-400 mb-5">{t.loginSubtitle}</p>
-
-        <form onSubmit={handleSubmit} className="space-y-4">
-          <div>
-            <label htmlFor="staff-pin-input" className="block text-sm font-medium mb-1.5">
-              {t.loginPinLabel}
-            </label>
-            <input
-              id="staff-pin-input"
-              type="password"
-              inputMode="numeric"
-              autoFocus
-              value={pin}
-              onChange={(e) => {
-                setPin(e.target.value.replace(/\D/g, '').slice(0, 6));
-                setError('');
-              }}
-              placeholder={t.loginPinPlaceholder}
-              className="w-full px-4 py-2.5 text-center text-lg font-mono tracking-[0.35em] placeholder:tracking-normal placeholder:text-sm placeholder:font-sans rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-teal-500"
-            />
-          </div>
-
-          {error && (
-            <div role="alert" className="text-sm text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 rounded-lg px-3 py-2">
-              {error}
+        {pairingNeeded ? (
+          <form onSubmit={handleRedeemPairing} className="space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-lg bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-400 flex items-center justify-center shrink-0">
+                <Link2 className="w-5 h-5" />
+              </div>
+              <div>
+                <h1 className="text-lg font-bold">{t.devicePairingTitle}</h1>
+                <p className="text-xs text-slate-500 dark:text-slate-400">{t.devicePairingDesc}</p>
+              </div>
             </div>
-          )}
 
-          <div className="grid grid-cols-3 gap-2">
-            {['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((digit) => (
+            <div>
+              <label htmlFor="pairing-code-input" className="block text-sm font-medium mb-1">
+                {t.pairingCodeLabel}
+              </label>
+              <input
+                id="pairing-code-input"
+                type="text"
+                maxLength={12}
+                value={pairingCode}
+                onChange={(e) => {
+                  setPairingCode(e.target.value.toUpperCase());
+                  setError('');
+                }}
+                placeholder="A7B9C2"
+                className="w-full px-4 py-2.5 text-center text-lg font-mono tracking-widest uppercase rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-teal-500"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="pairing-label-input" className="block text-sm font-medium mb-1">
+                {t.pairingDeviceLabel}
+              </label>
+              <input
+                id="pairing-label-input"
+                type="text"
+                value={deviceLabel}
+                onChange={(e) => setDeviceLabel(e.target.value)}
+                className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-teal-500"
+              />
+            </div>
+
+            {error && (
+              <div role="alert" className="text-sm text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 rounded-lg px-3 py-2">
+                {error}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={pairingBusy || !pairingCode.trim()}
+              className="w-full py-2.5 px-4 text-sm font-semibold rounded-lg bg-teal-600 hover:bg-teal-700 text-white transition-colors disabled:opacity-50"
+            >
+              {t.pairDeviceBtn}
+            </button>
+          </form>
+        ) : (
+          <>
+            <div className="flex items-center gap-3 mb-5">
+              <div className="w-10 h-10 rounded-lg bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-400 flex items-center justify-center">
+                <Lock className="w-5 h-5" />
+              </div>
+              <div>
+                <h1 className="text-xl font-bold">{t.loginTitle}</h1>
+                <p className="text-xs text-slate-500 dark:text-slate-400">{doctorTitle}</p>
+              </div>
+            </div>
+
+            <p className="text-sm text-slate-600 dark:text-slate-400 mb-5">{t.loginSubtitle}</p>
+
+            {bootstrap?.mode === 'demo' && (
+              <div className="mb-4 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200">
+                <div className="font-bold uppercase tracking-wide mb-1">{t.demoModeBannerTitle}</div>
+                <div className="font-mono">
+                  Owner: 810101 · Doctor: 820202 · Reception: 830303 · Pharmacy: 840404
+                </div>
+              </div>
+            )}
+
+            <form onSubmit={handleSubmit} className="space-y-4">
+              <div>
+                <label htmlFor="staff-pin-input" className="block text-sm font-medium mb-1.5">
+                  {t.loginPinLabel}
+                </label>
+                <input
+                  id="staff-pin-input"
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={8}
+                  autoFocus
+                  value={pin}
+                  onChange={(e) => {
+                    setPin(e.target.value.replace(/\D/g, '').slice(0, 8));
+                    setError('');
+                  }}
+                  placeholder={t.loginPinPlaceholder}
+                  className="w-full px-4 py-2.5 text-center text-lg font-mono tracking-[0.35em] placeholder:tracking-normal placeholder:text-sm placeholder:font-sans rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-teal-500"
+                />
+              </div>
+
+              {(error || cooldownSeconds > 0) && (
+                <div role="alert" className="text-sm text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 rounded-lg px-3 py-2">
+                  {cooldownSeconds > 0
+                    ? `${t.loginRateLimited} (${t.retryCooldownPrefix} ${cooldownSeconds}${t.secondsUnit})`
+                    : error}
+                </div>
+              )}
+
+              <div className="grid grid-cols-3 gap-2">
+                {['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((digit) => (
+                  <button
+                    key={digit}
+                    type="button"
+                    onClick={() => appendDigit(digit)}
+                    className="py-2.5 text-base font-semibold font-mono rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                  >
+                    {digit}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPin('');
+                    setError('');
+                  }}
+                  className="py-2.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
+                >
+                  {t.loginClear}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => appendDigit('0')}
+                  className="py-2.5 text-base font-semibold font-mono rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                >
+                  0
+                </button>
+                <button
+                  type="button"
+                  aria-label="Backspace"
+                  onClick={() => setPin((p) => p.slice(0, -1))}
+                  className="py-2.5 flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
+                >
+                  <Delete className="w-4 h-4" />
+                </button>
+              </div>
+
               <button
-                key={digit}
-                type="button"
-                onClick={() => appendDigit(digit)}
-                className="py-2.5 text-base font-semibold font-mono rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                type="submit"
+                disabled={submitting || !pin || cooldownSeconds > 0}
+                className="w-full py-2.5 px-4 text-sm font-semibold rounded-lg bg-teal-600 hover:bg-teal-700 text-white transition-colors disabled:opacity-50"
               >
-                {digit}
+                {t.loginButton}
               </button>
-            ))}
-            <button
-              type="button"
-              onClick={() => {
-                setPin('');
-                setError('');
-              }}
-              className="py-2.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
-            >
-              {t.loginClear}
-            </button>
-            <button
-              type="button"
-              onClick={() => appendDigit('0')}
-              className="py-2.5 text-base font-semibold font-mono rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-            >
-              0
-            </button>
-            <button
-              type="button"
-              aria-label="Backspace"
-              onClick={() => setPin((p) => p.slice(0, -1))}
-              className="py-2.5 flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
-            >
-              <Delete className="w-4 h-4" />
-            </button>
-          </div>
+            </form>
 
-          <button
-            type="submit"
-            disabled={submitting || !pin}
-            className="w-full py-2.5 px-4 text-sm font-semibold rounded-lg bg-teal-600 hover:bg-teal-700 text-white transition-colors disabled:opacity-50"
-          >
-            {t.loginButton}
-          </button>
-        </form>
-
-        <div className="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 text-center">
-          <button
-            type="button"
-            onClick={() => setShowPinHelp(true)}
-            className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-teal-700 dark:hover:text-teal-300"
-          >
-            <KeyRound className="w-3.5 h-3.5" />
-            <span>{t.forgotOwnerPinBtn}</span>
-          </button>
-        </div>
+            <div className="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 text-center">
+              <button
+                type="button"
+                onClick={() => setShowPinHelp(true)}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-teal-700 dark:hover:text-teal-300"
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                <span>{t.forgotOwnerPinBtn}</span>
+              </button>
+            </div>
+          </>
+        )}
       </div>
+
+      {/* Mandatory PIN Change Modal */}
+      {pendingRotationUser && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="change-pin-modal-title"
+          className="fixed inset-0 z-50 bg-slate-950/75 flex items-center justify-center p-4"
+        >
+          <form
+            onSubmit={handleCompletePinRotation}
+            className="max-w-md w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-4 shadow-xl"
+          >
+            <div className="flex items-start gap-2.5">
+              <ShieldCheck className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              <div>
+                <h2 id="change-pin-modal-title" className="text-base font-bold">
+                  {t.changePinModalTitle}
+                </h2>
+                <p className="text-xs text-slate-600 dark:text-slate-400 mt-1">
+                  {pendingRotationUser.name} ({pendingRotationUser.role}) — {t.changePinModalDesc}
+                </p>
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="rotation-new-pin" className="block text-xs font-medium mb-1">
+                {t.newPinLabel}
+              </label>
+              <input
+                id="rotation-new-pin"
+                type="password"
+                inputMode="numeric"
+                maxLength={8}
+                autoFocus
+                value={newPin}
+                onChange={(e) => {
+                  setNewPin(e.target.value.replace(/\D/g, '').slice(0, 8));
+                  setRotationError('');
+                }}
+                placeholder="592841"
+                className="w-full px-3 py-2 text-sm font-mono tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="rotation-confirm-pin" className="block text-xs font-medium mb-1">
+                {t.confirmNewPinLabel}
+              </label>
+              <input
+                id="rotation-confirm-pin"
+                type="password"
+                inputMode="numeric"
+                maxLength={8}
+                value={confirmNewPin}
+                onChange={(e) => {
+                  setConfirmNewPin(e.target.value.replace(/\D/g, '').slice(0, 8));
+                  setRotationError('');
+                }}
+                placeholder="592841"
+                className="w-full px-3 py-2 text-sm font-mono tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+              />
+            </div>
+
+            {rotationError && (
+              <div role="alert" className="text-xs text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 rounded-lg px-3 py-2">
+                {rotationError}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={rotationBusy || !newPin || !confirmNewPin}
+              className="w-full py-2.5 px-4 text-sm font-semibold rounded-lg bg-teal-600 hover:bg-teal-700 text-white disabled:opacity-50"
+            >
+              {t.updatePinBtn}
+            </button>
+          </form>
+        </div>
+      )}
 
       {showPinHelp && (
         <div
@@ -257,9 +525,9 @@ export default function StaffLoginGate({
 
             <div className="space-y-3 text-xs">
               {[
-                { id: 'cli', label: t.forgotOwnerPinStepCli, cmd: 'npm run reset-owner-pin -- 5678' },
-                { id: 'exe', label: t.forgotOwnerPinStepExe, cmd: '"Clinic Manager.exe" --reset-owner-pin=5678' },
-                { id: 'env', label: t.forgotOwnerPinStepEnv, cmd: 'RESET_OWNER_PIN=5678' },
+                { id: 'cli', label: t.forgotOwnerPinStepCli, cmd: 'npm run reset-owner-pin -- 592841' },
+                { id: 'exe', label: t.forgotOwnerPinStepExe, cmd: '"Clinic Manager.exe" --reset-owner-pin=592841' },
+                { id: 'env', label: t.forgotOwnerPinStepEnv, cmd: 'RESET_OWNER_PIN=592841' },
               ].map((item) => (
                 <div key={item.id} className="space-y-1">
                   <div className="font-semibold text-slate-700 dark:text-slate-200">{item.label}</div>

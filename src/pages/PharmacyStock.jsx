@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Package, AlertTriangle, Clock, Plus, Edit3, Trash2, ClipboardList, X, Printer } from 'lucide-react';
 import { translations } from '../i18n/translations';
-import { classifyStockItem, formatCurrencyINR } from '../utils/clinicLogic';
+import { classifyStockItem, formatCurrencyINR, getUnitMrp } from '../utils/clinicLogic';
 
 export default function PharmacyStock({ lang, api, showToast }) {
   const t = translations[lang] || translations.en;
@@ -19,6 +19,7 @@ export default function PharmacyStock({ lang, api, showToast }) {
     stock_qty: 50,
     min_stock: 15,
     mrp: 0,
+    units_per_pack: 1,
     supplier: '',
   };
   const [form, setForm] = useState(emptyForm);
@@ -253,7 +254,7 @@ export default function PharmacyStock({ lang, api, showToast }) {
             </div>
           </div>
 
-          <div className="grid grid-cols-3 gap-2">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
             <div>
               <label htmlFor="med-qty" className="block text-xs font-medium mb-1">
                 {t.medStockLabel}
@@ -291,6 +292,20 @@ export default function PharmacyStock({ lang, api, showToast }) {
                 step="0.5"
                 value={form.mrp}
                 onChange={(e) => setForm({ ...form, mrp: Number(e.target.value) })}
+                className="w-full px-2.5 py-2 text-sm font-mono tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+              />
+            </div>
+            <div>
+              <label htmlFor="med-pack" className="block text-xs font-medium mb-1">
+                {t.unitsPerPackLabel}
+              </label>
+              <input
+                id="med-pack"
+                type="number"
+                min="1"
+                max="1000"
+                value={form.units_per_pack ?? 1}
+                onChange={(e) => setForm({ ...form, units_per_pack: Math.max(1, Number(e.target.value) || 1) })}
                 className="w-full px-2.5 py-2 text-sm font-mono tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
               />
             </div>
@@ -401,14 +416,19 @@ export default function PharmacyStock({ lang, api, showToast }) {
                         {m.stock_qty}
                       </td>
                       <td className="py-2.5 px-3 text-right font-mono tabular-nums">
-                        {formatCurrencyINR(m.mrp)}
+                        <div>{formatCurrencyINR(m.mrp)}</div>
+                        {(Number(m.units_per_pack) || 1) > 1 && (
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                            {t.unitMrpLabel}: {formatCurrencyINR(getUnitMrp(m))} ({m.units_per_pack})
+                          </div>
+                        )}
                       </td>
                       <td className="py-2.5 px-3 whitespace-nowrap">{statusBadge(m.alertStatus)}</td>
                       <td className="py-2.5 pl-3 text-right whitespace-nowrap">
                         <button
                           type="button"
                           aria-label={`${t.edit} ${m.name}`}
-                          onClick={() => setForm(m)}
+                          onClick={() => setForm({ ...m, units_per_pack: m.units_per_pack || 1 })}
                           className="p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded"
                         >
                           <Edit3 className="w-3.5 h-3.5" />

@@ -14,6 +14,7 @@ import {
   BarChart3,
   TrendingUp,
   Database,
+  FlaskConical,
 } from 'lucide-react';
 import { translations } from './i18n/translations';
 import { getClinicAPI } from './utils/clinicBridge';
@@ -40,6 +41,7 @@ export default function App() {
   const [lang, setLang] = useState('en');
   const [darkMode, setDarkMode] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [bootstrap, setBootstrap] = useState(null);
   const [config, setConfig] = useState(null);
   const [currentUser, setCurrentUser] = useState(null);
   const [activeTab, setActiveTab] = useState('reception');
@@ -86,20 +88,50 @@ export default function App() {
     }
   }, [api]);
 
+  const refreshBootstrapAndData = useCallback(async () => {
+    const [boot, cfg, qState, netInfo] = await Promise.all([
+      api.getBootstrapState?.().catch(() => null),
+      api.getConfig?.(),
+      api.getQueueState?.(),
+      api?.isElectron ? api.getNetworkInfo?.() : Promise.resolve(null),
+    ]);
+    if (boot && !boot.error) setBootstrap(boot);
+    setConfig(cfg || boot?.config || null);
+    if (qState && !qState.error) setQueueState(qState);
+    else if (boot?.queueState) setQueueState(boot.queueState);
+    if (netInfo?.devices) setDeviceSummary(netInfo.devices);
+    return { boot, cfg };
+  }, [api]);
+
+  const handleSwitchMode = useCallback(
+    async (targetMode) => {
+      const res = await api.setAppMode?.(targetMode);
+      if (!res || res.error || res.ok === false) {
+        showToast(res?.error === 'FORBIDDEN' ? t.ownerRequiredError : t.genericSaveError, 'error');
+        return;
+      }
+      setCurrentUser(null);
+      const { boot, cfg } = await refreshBootstrapAndData();
+      const isFirst = Boolean(boot?.isFirstRun || cfg?.is_setup_complete === 0);
+      setShowSetup(isFirst);
+      showToast(targetMode === 'demo' ? t.switchedToDemoToast : t.switchedToProductionToast, 'info');
+    },
+    [api, refreshBootstrapAndData, showToast, t]
+  );
+
   useEffect(() => {
     let mounted = true;
     (async () => {
       try {
-        const [cfg, qState, netInfo] = await Promise.all([
-          api.getConfig(),
-          api.getQueueState(),
-          api?.isElectron ? api.getNetworkInfo?.() : Promise.resolve(null),
-        ]);
+        const { boot, cfg } = await refreshBootstrapAndData();
         if (!mounted) return;
-        setConfig(cfg);
-        setQueueState(qState);
-        if (netInfo?.devices) setDeviceSummary(netInfo.devices);
-        if (setupParam || (cfg && cfg.is_setup_complete === 0 && !isTvMode && !liveTokenParam && !isInstallMode)) {
+        const shouldOpenSetup =
+          setupParam ||
+          ((Boolean(boot?.isFirstRun) || cfg?.is_setup_complete === 0) &&
+            !isTvMode &&
+            !liveTokenParam &&
+            !isInstallMode);
+        if (shouldOpenSetup) {
           setShowSetup(true);
         }
       } finally {
@@ -128,7 +160,7 @@ export default function App() {
       unsubDevices?.();
       unsubUnauthorized?.();
     };
-  }, [api, isTvMode, liveTokenParam, setupParam]);
+  }, [api, isTvMode, liveTokenParam, setupParam, isInstallMode, refreshBootstrapAndData]);
 
   const toggleLang = () => setLang((prev) => (prev === 'en' ? 'mr' : 'en'));
   const toggleDark = () => setDarkMode((prev) => !prev);
@@ -186,6 +218,7 @@ export default function App() {
         lang={lang}
         onToggleLang={toggleLang}
         config={config}
+        api={api}
         queueState={queueState}
         tokenNumber={liveTokenParam}
         onRefreshQueue={refreshQueue}
@@ -203,10 +236,18 @@ export default function App() {
           darkMode={darkMode}
           onToggleDark={toggleDark}
           config={config}
+          bootstrap={bootstrap}
           api={api}
-          onComplete={(savedCfg) => {
+          onSwitchMode={handleSwitchMode}
+          onComplete={async (savedCfg) => {
             setConfig(savedCfg);
             setShowSetup(false);
+            if (savedCfg?.user) {
+              setCurrentUser(savedCfg.user);
+            }
+            const boot = await api.getBootstrapState?.().catch(() => null);
+            if (boot && !boot.error) setBootstrap(boot);
+            refreshQueue();
           }}
           onCancel={config?.is_setup_complete ? () => setShowSetup(false) : null}
           showToast={showToast}
@@ -217,7 +258,7 @@ export default function App() {
   }
 
   // Role-Based Staff PIN Login Gate
-  if (!currentUser) {
+  if (!currentUser || currentUser.must_change_pin) {
     return (
       <>
         <StaffLoginGate
@@ -226,9 +267,13 @@ export default function App() {
           darkMode={darkMode}
           onToggleDark={toggleDark}
           config={config}
+          bootstrap={bootstrap}
           api={api}
           deviceSummary={deviceSummary}
           onOpenDevices={() => setShowDevices(true)}
+          onSwitchMode={handleSwitchMode}
+          onRefreshBootstrap={refreshBootstrapAndData}
+          showToast={showToast}
           onLoginSuccess={(user) => {
             setCurrentUser(user);
             refreshQueue();
@@ -284,6 +329,22 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
+      {bootstrap?.mode === 'demo' && (
+        <div className="bg-amber-500 text-slate-950 px-4 py-1.5 text-xs font-semibold flex flex-wrap items-center justify-between gap-2 no-print">
+          <div className="flex items-center gap-2">
+            <FlaskConical className="w-4 h-4 shrink-0" />
+            <span>{t.demoModeBannerTitle}</span>
+            <span className="hidden sm:inline font-normal opacity-90">— {t.demoModeBannerDesc}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => handleSwitchMode('production')}
+            className="px-2.5 py-0.5 rounded bg-slate-950 text-amber-300 hover:bg-slate-900 font-semibold whitespace-nowrap"
+          >
+            {t.switchToProductionBtn}
+          </button>
+        </div>
+      )}
       {/* Compact Single-Row Top Navigation Bar (with responsive mobile tab strip < lg) */}
       <header className="sticky top-0 z-30 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 no-print">
         <div className="max-w-[1440px] mx-auto px-3 sm:px-4 h-14 flex items-center justify-between gap-2">
@@ -431,6 +492,7 @@ export default function App() {
           <BillingCounter
             lang={lang}
             config={config}
+            currentUser={currentUser}
             api={api}
             onQueueChange={setQueueState}
             showToast={showToast}
@@ -455,7 +517,9 @@ export default function App() {
           <DataSettings
             lang={lang}
             config={config}
+            bootstrap={bootstrap}
             api={api}
+            onSwitchMode={handleSwitchMode}
             onOpenSetup={() => setShowSetup(true)}
             showToast={showToast}
           />

@@ -1,7 +1,13 @@
 import React, { useState } from 'react';
-import { Building2, Upload, Trash2, CheckCircle2, Languages, Sun, Moon, KeyRound } from 'lucide-react';
+import { Building2, Upload, Trash2, CheckCircle2, Languages, Sun, Moon, KeyRound, ShieldCheck, FlaskConical } from 'lucide-react';
 import { translations } from '../i18n/translations';
-import { CLINIC_RX_NOTE_PRESETS, DEFAULT_CLINIC_RX_NOTE, formatInstallationCode, isValidLogoDataUrl } from '../utils/clinicLogic';
+import {
+  CLINIC_RX_NOTE_PRESETS,
+  DEFAULT_CLINIC_RX_NOTE,
+  formatInstallationCode,
+  isValidLogoDataUrl,
+  validateNewStaffPin,
+} from '../utils/clinicLogic';
 import SignaturePadField from '../components/SignaturePadField';
 
 export default function SetupWizard({
@@ -10,28 +16,36 @@ export default function SetupWizard({
   darkMode,
   onToggleDark,
   config,
+  bootstrap,
   api,
   onComplete,
   onCancel,
+  onSwitchMode,
   showToast,
 }) {
   const t = translations[lang] || translations.en;
+  const needsOwnerEnrollment = Boolean(bootstrap?.isFirstRun || config?.has_owner === false || config?.is_setup_complete === 0);
+  const isFreshProd = needsOwnerEnrollment && bootstrap?.mode !== 'demo';
 
   const [form, setForm] = useState({
-    clinic_name_en: config?.clinic_name_en || 'Sahyadri Health Clinic',
-    clinic_name_mr: config?.clinic_name_mr || 'सह्याद्री हेल्थ क्लिनिक',
-    doctor_name_en: config?.doctor_name_en || 'Dr. Rohan Kulkarni (MBBS, MD)',
-    doctor_name_mr: config?.doctor_name_mr || 'डॉ. रोहन कुलकर्णी',
+    clinic_name_en: config?.clinic_name_en || (isFreshProd ? '' : 'Sahyadri Health Clinic'),
+    clinic_name_mr: config?.clinic_name_mr || '',
+    doctor_name_en: config?.doctor_name_en || (isFreshProd ? '' : 'Dr. Rohan Kulkarni (MBBS, MD)'),
+    doctor_name_mr: config?.doctor_name_mr || '',
     doctor_reg_no: config?.doctor_reg_no || '',
     rx_header_extra: config?.rx_header_extra || '',
     rx_footer_note: config?.rx_footer_note || DEFAULT_CLINIC_RX_NOTE[lang === 'mr' ? 'mr' : 'en'],
-    phone: config?.phone || '9822011223',
-    address: config?.address || 'Station Road, Pune 411001',
+    phone: config?.phone || '',
+    address: config?.address || '',
     consult_fee: config?.consult_fee ?? 300,
     avg_consult_mins: config?.avg_consult_mins ?? 10,
     logo_data_url: config?.logo_data_url || '',
     signature_data_url: config?.signature_data_url || '',
   });
+  const [ownerName, setOwnerName] = useState('Clinic Owner');
+  const [ownerPin, setOwnerPin] = useState('');
+  const [confirmOwnerPin, setConfirmOwnerPin] = useState('');
+  const [setupClaimCode, setSetupClaimCode] = useState('');
   const [saving, setSaving] = useState(false);
 
   const handleLogoUpload = async (e) => {
@@ -69,16 +83,43 @@ export default function SetupWizard({
       showToast(t.setupValidationError, 'error');
       return;
     }
+    if (needsOwnerEnrollment) {
+      const check = validateNewStaffPin(ownerPin);
+      if (!check.ok) {
+        showToast(check.error === 'PIN_TOO_TRIVIAL' ? t.pinTooTrivialError : t.pinTooWeakError, 'error');
+        return;
+      }
+      if (ownerPin.trim() !== confirmOwnerPin.trim()) {
+        showToast(t.pinMismatchError, 'error');
+        return;
+      }
+      if (bootstrap?.requireSetupClaimCode && !setupClaimCode.trim()) {
+        showToast(t.setupClaimCodeRequiredError, 'error');
+        return;
+      }
+    }
+
     setSaving(true);
     try {
-      const saved = await api.saveConfig({
+      const payload = {
         ...form,
         is_setup_complete: 1,
-      });
+        ...(needsOwnerEnrollment
+          ? {
+              owner_name: ownerName.trim() || 'Clinic Owner',
+              owner_pin: ownerPin.trim(),
+              ...(setupClaimCode.trim() ? { setup_claim_code: setupClaimCode.trim() } : {}),
+            }
+          : {}),
+      };
+      const saved = await api.saveConfig(payload);
       if (!saved || saved.error || saved.ok === false) {
         if (saved?.error === 'FORBIDDEN') showToast(t.ownerRequiredError, 'error');
         else if (saved?.error === 'INVALID_LOGO') showToast(t.invalidLogoError, 'error');
         else if (saved?.error === 'INVALID_SIGNATURE') showToast(t.invalidSignatureError, 'error');
+        else if (saved?.error === 'PIN_TOO_WEAK') showToast(t.pinTooWeakError, 'error');
+        else if (saved?.error === 'PIN_TOO_TRIVIAL') showToast(t.pinTooTrivialError, 'error');
+        else if (saved?.error === 'SETUP_CLAIM_CODE_REQUIRED') showToast(t.setupClaimCodeRequiredError, 'error');
         else showToast(t.genericSaveError, 'error');
         return;
       }
@@ -92,7 +133,7 @@ export default function SetupWizard({
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col justify-center py-8 px-4">
       <div className="max-w-3xl w-full mx-auto">
-        <div className="flex items-center justify-between mb-6">
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-lg bg-teal-600 text-white flex items-center justify-center">
               <Building2 className="w-5 h-5" />
@@ -102,7 +143,17 @@ export default function SetupWizard({
               <p className="text-sm text-slate-500 dark:text-slate-400">{t.setupSubtitle}</p>
             </div>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {needsOwnerEnrollment && bootstrap?.isLoopback && typeof onSwitchMode === 'function' && (
+              <button
+                type="button"
+                onClick={() => onSwitchMode('demo')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/50 whitespace-nowrap"
+              >
+                <FlaskConical className="w-3.5 h-3.5" />
+                <span>{t.tryDemoModeBtn}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={onToggleLang}
@@ -137,6 +188,78 @@ export default function SetupWizard({
               </span>
             </div>
           )}
+
+          {needsOwnerEnrollment && (
+            <div className="p-4 rounded-xl bg-teal-50/70 dark:bg-teal-950/30 border border-teal-200 dark:border-teal-900 space-y-3">
+              <div className="flex items-start gap-2.5">
+                <ShieldCheck className="w-5 h-5 text-teal-700 dark:text-teal-400 shrink-0 mt-0.5" />
+                <div>
+                  <h2 className="text-sm font-bold text-teal-900 dark:text-teal-100">{t.ownerEnrollmentTitle}</h2>
+                  <p className="text-xs text-teal-700 dark:text-teal-300">{t.ownerEnrollmentHint}</p>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-medium mb-1" htmlFor="owner_name">
+                    {t.ownerNameLabel}
+                  </label>
+                  <input
+                    id="owner_name"
+                    type="text"
+                    value={ownerName}
+                    onChange={(e) => setOwnerName(e.target.value)}
+                    placeholder={t.ownerNamePlaceholder}
+                    className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-teal-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium mb-1" htmlFor="owner_pin">
+                    {t.ownerPinLabel}
+                  </label>
+                  <input
+                    id="owner_pin"
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={8}
+                    value={ownerPin}
+                    onChange={(e) => setOwnerPin(e.target.value.replace(/\D/g, '').slice(0, 8))}
+                    placeholder="592841"
+                    className="w-full px-3 py-2 text-sm font-mono tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-teal-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium mb-1" htmlFor="owner_pin_confirm">
+                    {t.ownerPinConfirmLabel}
+                  </label>
+                  <input
+                    id="owner_pin_confirm"
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={8}
+                    value={confirmOwnerPin}
+                    onChange={(e) => setConfirmOwnerPin(e.target.value.replace(/\D/g, '').slice(0, 8))}
+                    placeholder="592841"
+                    className="w-full px-3 py-2 text-sm font-mono tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-teal-500"
+                  />
+                </div>
+              </div>
+              {bootstrap?.requireSetupClaimCode && (
+                <div>
+                  <label className="block text-xs font-medium mb-1" htmlFor="setup_claim_code">
+                    {t.setupClaimCodeLabel}
+                  </label>
+                  <input
+                    id="setup_claim_code"
+                    type="text"
+                    value={setupClaimCode}
+                    onChange={(e) => setSetupClaimCode(e.target.value.toUpperCase())}
+                    className="w-full px-3 py-2 text-sm font-mono uppercase rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-teal-500"
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
               <label className="block text-sm font-medium mb-1.5" htmlFor="clinic_name_en">

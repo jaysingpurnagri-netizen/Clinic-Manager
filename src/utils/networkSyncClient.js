@@ -1,10 +1,17 @@
 import { getTodayIsoDate } from './clinicLogic';
 
+const DEVICE_STORAGE_KEY = 'clinic_paired_device_v1';
+
 let authToken = null;
+let pairedCredential = null;
+let cachedTvToken = null;
+let lastBootstrap = null;
 let serverProbePromise = null;
 let serverReachable = false;
 let wsInstance = null;
 let wsReconnectTimer = null;
+let wsCustomOrigin = null;
+let connectionStatus = 'offline'; // 'connected' | 'reconnecting' | 'offline'
 
 const queueListeners = new Set();
 const configListeners = new Set();
@@ -12,6 +19,51 @@ const deviceListeners = new Set();
 const announceListeners = new Set();
 const stockListeners = new Set();
 const unauthorizedListeners = new Set();
+const connectionStatusListeners = new Set();
+
+function loadStoredDeviceCredential() {
+  if (pairedCredential) return pairedCredential;
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(DEVICE_STORAGE_KEY);
+    if (raw && raw.includes(':')) {
+      pairedCredential = raw.trim();
+      return pairedCredential;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+export function savePairedDeviceCredential(deviceId, deviceSecret) {
+  const val = deviceId && deviceSecret ? `${deviceId}:${deviceSecret}` : null;
+  pairedCredential = val;
+  if (typeof window !== 'undefined') {
+    try {
+      if (val) window.localStorage.setItem(DEVICE_STORAGE_KEY, val);
+      else window.localStorage.removeItem(DEVICE_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  }
+  sendWsHello();
+  return val;
+}
+
+export function clearPairedDeviceCredential() {
+  return savePairedDeviceCredential(null, null);
+}
+
+function setConnectionStatus(next) {
+  if (connectionStatus === next) return;
+  connectionStatus = next;
+  connectionStatusListeners.forEach((cb) => cb(connectionStatus));
+}
+
+export function getConnectionStatus() {
+  return connectionStatus;
+}
 
 function detectDeviceType() {
   if (typeof window === 'undefined') return 'PC';
@@ -19,6 +71,23 @@ function detectDeviceType() {
   if (params.get('tv') === '1') return 'TV';
   if (params.get('token')) return 'MOBILE';
   return 'PC';
+}
+
+function sendWsHello() {
+  if (!wsInstance || wsInstance.readyState !== WebSocket.OPEN) return;
+  try {
+    wsInstance.send(
+      JSON.stringify({
+        type: 'hello',
+        deviceType: detectDeviceType(),
+        token: authToken,
+        deviceCredential: loadStoredDeviceCredential(),
+        tvToken: cachedTvToken,
+      })
+    );
+  } catch {
+    // ignore
+  }
 }
 
 function triggerDownload(filename, content, mimeType) {
@@ -58,34 +127,37 @@ export function getAuthToken() {
 
 export function setAuthToken(token) {
   authToken = token || null;
-  if (wsInstance && wsInstance.readyState === WebSocket.OPEN) {
-    wsInstance.send(
-      JSON.stringify({
-        type: 'hello',
-        deviceType: detectDeviceType(),
-        token: authToken,
-      })
-    );
+  sendWsHello();
+}
+
+export function setTvToken(token) {
+  if (token && token !== cachedTvToken) {
+    cachedTvToken = token;
+    sendWsHello();
   }
 }
 
 export function connectSyncWebSocket(customOrigin = null) {
   if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
+  if (customOrigin) wsCustomOrigin = customOrigin;
+  const originToUse = customOrigin || wsCustomOrigin;
   if (wsInstance && (wsInstance.readyState === WebSocket.OPEN || wsInstance.readyState === WebSocket.CONNECTING)) {
     return;
   }
 
   let wsUrl = '';
-  if (customOrigin) {
-    wsUrl = customOrigin.replace(/^http/, 'ws') + '/ws';
+  if (originToUse) {
+    wsUrl = originToUse.replace(/^http/, 'ws') + '/ws';
   } else {
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     wsUrl = `${proto}//${window.location.host}/ws`;
   }
 
+  const wasReconnect = connectionStatus === 'reconnecting';
   try {
     wsInstance = new WebSocket(wsUrl);
   } catch {
+    setConnectionStatus('reconnecting');
     return;
   }
 
@@ -94,16 +166,14 @@ export function connectSyncWebSocket(customOrigin = null) {
       clearTimeout(wsReconnectTimer);
       wsReconnectTimer = null;
     }
-    try {
-      wsInstance.send(
-        JSON.stringify({
-          type: 'hello',
-          deviceType: detectDeviceType(),
-          token: authToken,
-        })
-      );
-    } catch {
-      // ignore
+    setConnectionStatus('connected');
+    sendWsHello();
+    if (wasReconnect) {
+      serverClinicAPI.getQueueState().then((qState) => {
+        if (qState && !qState.error) {
+          queueListeners.forEach((cb) => cb(qState));
+        }
+      }).catch(() => {});
     }
   };
 
@@ -127,12 +197,18 @@ export function connectSyncWebSocket(customOrigin = null) {
     }
   };
 
-  wsInstance.onclose = () => {
+  wsInstance.onclose = (evt) => {
     wsInstance = null;
+    if (evt?.code === 4403) {
+      clearPairedDeviceCredential();
+      authToken = null;
+      unauthorizedListeners.forEach((cb) => cb());
+    }
+    setConnectionStatus('reconnecting');
     if (!wsReconnectTimer) {
       wsReconnectTimer = setTimeout(() => {
         wsReconnectTimer = null;
-        connectSyncWebSocket(customOrigin);
+        connectSyncWebSocket(originToUse);
       }, 2500);
     }
   };
@@ -144,26 +220,36 @@ export function connectSyncWebSocket(customOrigin = null) {
 
 export async function probeServerAvailable() {
   if (typeof window === 'undefined' || window.clinicAPI?.isElectron) return false;
+  if (serverReachable) return true;
   if (serverProbePromise) return serverProbePromise;
 
   serverProbePromise = (async () => {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 2000);
+    const timer = setTimeout(() => controller.abort(), 2500);
     try {
+      const devCred = loadStoredDeviceCredential();
       const res = await fetch('/api/public/bootstrap', {
         signal: controller.signal,
-        headers: { Accept: 'application/json' },
+        headers: {
+          Accept: 'application/json',
+          ...(devCred ? { 'X-Clinic-Device': devCred } : {}),
+        },
       });
       const contentType = res.headers.get('content-type') || '';
       if (res.ok && contentType.includes('application/json')) {
+        const data = await res.json();
+        lastBootstrap = data;
+        if (data?.tvToken) cachedTvToken = data.tvToken;
         serverReachable = true;
         connectSyncWebSocket();
         return true;
       }
       serverReachable = false;
+      serverProbePromise = null;
       return false;
     } catch {
       serverReachable = false;
+      serverProbePromise = null;
       return false;
     } finally {
       clearTimeout(timer);
@@ -185,6 +271,10 @@ async function apiFetch(url, options = {}) {
   if (authToken) {
     headers.Authorization = `Bearer ${authToken}`;
   }
+  const devCred = loadStoredDeviceCredential();
+  if (devCred) {
+    headers['X-Clinic-Device'] = devCred;
+  }
   try {
     const res = await fetch(url, { ...options, headers });
     const rawText = await res.text();
@@ -196,17 +286,18 @@ async function apiFetch(url, options = {}) {
         data = null;
       }
     }
-    if (res.status === 401 && !url.endsWith('/api/auth/login')) {
+    if (res.status === 401 && !url.endsWith('/api/auth/login') && !url.endsWith('/api/auth/change-pin')) {
       authToken = null;
       unauthorizedListeners.forEach((cb) => cb());
     }
     if (!res.ok) {
       return data && typeof data === 'object'
-        ? data
+        ? { ...data, ok: false, status: res.status }
         : { ok: false, error: 'SERVER_ERROR', status: res.status };
     }
     return data !== null ? data : { ok: true };
   } catch {
+    setConnectionStatus('offline');
     return { ok: false, error: 'NETWORK_ERROR' };
   }
 }
@@ -236,25 +327,60 @@ export const syncEvents = {
     unauthorizedListeners.add(cb);
     return () => unauthorizedListeners.delete(cb);
   },
+  onConnectionStatus(cb) {
+    connectionStatusListeners.add(cb);
+    cb(connectionStatus);
+    return () => connectionStatusListeners.delete(cb);
+  },
 };
 
 export const serverClinicAPI = {
   isElectron: false,
   isNetworkSynced: true,
 
+  async getBootstrapState() {
+    const boot = await apiFetch('/api/public/bootstrap');
+    if (boot && boot.ok) {
+      lastBootstrap = boot;
+      if (boot.tvToken) setTvToken(boot.tvToken);
+      connectSyncWebSocket();
+    }
+    return boot;
+  },
+  getLastBootstrap() {
+    return lastBootstrap;
+  },
+  async setAppMode(mode) {
+    const res = await apiFetch('/api/mode', {
+      method: 'POST',
+      body: JSON.stringify({ mode }),
+    });
+    if (res?.ok) {
+      setAuthToken(null);
+      await this.getBootstrapState();
+    }
+    return res;
+  },
   async getConfig() {
     if (authToken) {
       const cfg = await apiFetch('/api/config');
       if (cfg && !cfg.error) return cfg;
     }
-    const boot = await apiFetch('/api/public/bootstrap');
+    const boot = await this.getBootstrapState();
     return boot?.config || null;
   },
   async saveConfig(payload) {
-    return apiFetch('/api/auth/setup', {
+    const res = await apiFetch('/api/auth/setup', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+    if (res?.token) {
+      setAuthToken(res.token);
+    }
+    if (!res?.error) {
+      await this.getBootstrapState();
+    }
+    return res;
   },
   async verifyPin(pin) {
     const res = await apiFetch('/api/auth/login', {
@@ -265,6 +391,12 @@ export const serverClinicAPI = {
       setAuthToken(res.token);
     }
     return res;
+  },
+  async changeOwnPin(currentPin, newPin) {
+    return apiFetch('/api/auth/change-pin', {
+      method: 'POST',
+      body: JSON.stringify({ currentPin, newPin }),
+    });
   },
   signOut() {
     const tokenToRevoke = authToken;
@@ -278,6 +410,34 @@ export const serverClinicAPI = {
         },
       }).catch(() => {});
     }
+  },
+  async createPairingCode(label, deviceType = 'PC') {
+    return apiFetch('/api/pairing/create', {
+      method: 'POST',
+      body: JSON.stringify({ label, deviceType }),
+    });
+  },
+  async redeemPairingCode(code, label = '') {
+    const res = await apiFetch('/api/pairing/redeem', {
+      method: 'POST',
+      body: JSON.stringify({ code, label }),
+    });
+    if (res?.ok && res.deviceId && res.deviceSecret) {
+      savePairedDeviceCredential(res.deviceId, res.deviceSecret);
+      await this.getBootstrapState();
+    }
+    return res;
+  },
+  async listPairedDevices() {
+    return apiFetch('/api/pairing/devices');
+  },
+  async revokePairedDevice(deviceId) {
+    return apiFetch(`/api/pairing/devices/${encodeURIComponent(deviceId)}`, {
+      method: 'DELETE',
+    });
+  },
+  async getSecurityAuditLog() {
+    return apiFetch('/api/security/audit');
   },
   async getStaff() {
     const res = await apiFetch('/api/staff');
@@ -304,7 +464,7 @@ export const serverClinicAPI = {
       const full = await apiFetch('/api/queue/full');
       if (full && !full.error) return full;
     }
-    const boot = await apiFetch('/api/public/bootstrap');
+    const boot = await this.getBootstrapState();
     return boot?.queueState || null;
   },
   async callNextPatient(targetQueueId = null) {
@@ -328,6 +488,9 @@ export const serverClinicAPI = {
   async getPatientPastVisits(patientId) {
     const res = await apiFetch(`/api/patients/${encodeURIComponent(patientId)}/visits`);
     return Array.isArray(res) ? res : [];
+  },
+  async getConsultationDetails(queueId) {
+    return apiFetch(`/api/consult/${encodeURIComponent(queueId)}`);
   },
   async getRxTemplates() {
     const res = await apiFetch('/api/rx-templates');
@@ -358,6 +521,12 @@ export const serverClinicAPI = {
   },
   async createBill(payload) {
     return apiFetch('/api/bills', { method: 'POST', body: JSON.stringify(payload) });
+  },
+  async voidBill(billId, reason) {
+    return apiFetch(`/api/bills/${encodeURIComponent(billId)}/void`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    });
   },
   async getTodayBillsAndSummary(date) {
     const q = date ? `?date=${encodeURIComponent(date)}` : '';
@@ -402,22 +571,31 @@ export const serverClinicAPI = {
     }
     return res;
   },
-  async createBackup() {
-    const res = await apiFetch('/api/backup');
+  async createBackup(passphrase = '') {
+    const cleanPass = String(passphrase || '').trim();
+    const res = cleanPass
+      ? await apiFetch('/api/backup', { method: 'POST', body: JSON.stringify({ passphrase: cleanPass }) })
+      : await apiFetch('/api/backup');
     if (res?.ok && res.base64) {
       const bytes = base64ToUint8(res.base64);
-      triggerDownload(res.filename || 'clinic-backup.db', new Blob([bytes], { type: 'application/octet-stream' }));
+      triggerDownload(
+        res.filename || 'clinic-backup.clinicbak',
+        new Blob([bytes], { type: 'application/octet-stream' })
+      );
       return { ok: true, filePath: res.filename };
     }
     return res;
   },
-  async backupToCustomFolder() {
-    return this.createBackup();
+  async backupToCustomFolder(passphrase = '') {
+    return this.createBackup(passphrase);
   },
-  async restoreBackup(fileBytes) {
+  async restoreBackup(fileBytes, passphrase = '') {
     if (!fileBytes) return { ok: false, canceled: true };
     const base64 = uint8ToBase64(new Uint8Array(fileBytes));
-    return apiFetch('/api/restore', { method: 'POST', body: JSON.stringify({ base64 }) });
+    return apiFetch('/api/restore', {
+      method: 'POST',
+      body: JSON.stringify({ base64, passphrase: String(passphrase || '').trim() }),
+    });
   },
   async openDataFolder() {
     return { ok: true, dataDir: 'Host Clinic Sync Server (data/clinic.db)' };
@@ -439,5 +617,6 @@ export const serverClinicAPI = {
     window.print();
     return { ok: true };
   },
+  getConnectionStatus,
   ...syncEvents,
 };

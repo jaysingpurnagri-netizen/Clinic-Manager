@@ -1,62 +1,41 @@
 const crypto = require('crypto');
+const fs = require('fs');
 const os = require('os');
 const express = require('express');
 const { WebSocketServer } = require('ws');
+const {
+  checkPinLockout,
+  clearPinLockout,
+  getTodayIsoDate,
+  hashPin,
+  hasRequiredSqliteTables,
+  isLegacyDefaultHash,
+  isValidIsoDate,
+  logSecurityEvent,
+  recordPinFailure,
+  recordSecurityAudit,
+  runClinicMigrations,
+  validateLoginPinFormat,
+  validateNewPin,
+  verifyPin,
+} = require('./clinicSecurityDb.cjs');
+const {
+  BusinessRuleError,
+  createBillTx,
+  registerTokenTx,
+  saveConsultationTx,
+  voidBillTx,
+} = require('./clinicBusinessLogic.cjs');
 
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const SESSION_IDLE_MS = Math.max(15, Number(process.env.SESSION_IDLE_MINS) || 120) * 60 * 1000;
 const SESSION_TTL_HOURS = Math.max(1, Math.min(24, Number(process.env.SESSION_TTL_HOURS) || 8));
 const TOKEN_TTL_MS = SESSION_TTL_HOURS * 60 * 60 * 1000;
+const TV_TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
 
 const SAFE_LOGO_DATA_URL_RE = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/;
 const MAX_LOGO_DATA_URL_LENGTH = 1_500_000;
-const MAX_RESTORE_BYTES = 10 * 1024 * 1024;
-const REQUIRED_SQLITE_TABLES = [
-  'clinic_config',
-  'staff',
-  'patients',
-  'queue_tokens',
-  'prescriptions',
-  'medicines',
-  'bills',
-];
-
-function logSecurityEvent(event, details = {}) {
-  try {
-    console.warn(
-      JSON.stringify({
-        level: 'SECURITY',
-        ts: new Date().toISOString(),
-        event,
-        ...details,
-      })
-    );
-  } catch {
-    // ignore logging failure
-  }
-}
-
-function getTodayIsoDate() {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
-}
-
-function isValidIsoDate(value) {
-  const str = String(value || '').trim();
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(str);
-  if (!match) return false;
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const dt = new Date(Date.UTC(year, month - 1, day));
-  return (
-    dt.getUTCFullYear() === year &&
-    dt.getUTCMonth() === month - 1 &&
-    dt.getUTCDate() === day
-  );
-}
+const MAX_RESTORE_BYTES = 15 * 1024 * 1024;
+const INSTALL_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 function isValidLogoDataUrl(value) {
   if (value === null || value === undefined || value === '') return true;
@@ -72,8 +51,6 @@ function sanitizeLogoDataUrl(value) {
   const trimmed = value.trim();
   return isValidLogoDataUrl(trimmed) ? trimmed : '';
 }
-
-const INSTALL_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 function normalizeInstallationCode(value) {
   return String(value || '')
@@ -96,7 +73,7 @@ function generateInstallationCode() {
 
 function ensureInstallationCode(queryAll, queryOne, execSql, preferredCode = '') {
   const cols = queryAll('PRAGMA table_info(clinic_config)').map((c) => c.name);
-  if (!cols.includes('installation_code')) {
+  if (cols.length > 0 && !cols.includes('installation_code')) {
     execSql("ALTER TABLE clinic_config ADD COLUMN installation_code TEXT DEFAULT ''");
   }
   const cfg = queryOne('SELECT id, installation_code FROM clinic_config WHERE id = 1');
@@ -113,17 +90,11 @@ function ensureInstallationCode(queryAll, queryOne, execSql, preferredCode = '')
 
 function ensureRxHeaderColumns(queryAll, execSql) {
   const cols = queryAll('PRAGMA table_info(clinic_config)').map((c) => c.name);
-  if (!cols.includes('doctor_reg_no')) {
-    execSql("ALTER TABLE clinic_config ADD COLUMN doctor_reg_no TEXT DEFAULT ''");
-  }
-  if (!cols.includes('rx_header_extra')) {
-    execSql("ALTER TABLE clinic_config ADD COLUMN rx_header_extra TEXT DEFAULT ''");
-  }
-  if (!cols.includes('signature_data_url')) {
-    execSql("ALTER TABLE clinic_config ADD COLUMN signature_data_url TEXT DEFAULT ''");
-  }
-  if (!cols.includes('rx_footer_note')) {
-    execSql("ALTER TABLE clinic_config ADD COLUMN rx_footer_note TEXT DEFAULT ''");
+  if (cols.length > 0) {
+    if (!cols.includes('doctor_reg_no')) execSql("ALTER TABLE clinic_config ADD COLUMN doctor_reg_no TEXT DEFAULT ''");
+    if (!cols.includes('rx_header_extra')) execSql("ALTER TABLE clinic_config ADD COLUMN rx_header_extra TEXT DEFAULT ''");
+    if (!cols.includes('signature_data_url')) execSql("ALTER TABLE clinic_config ADD COLUMN signature_data_url TEXT DEFAULT ''");
+    if (!cols.includes('rx_footer_note')) execSql("ALTER TABLE clinic_config ADD COLUMN rx_footer_note TEXT DEFAULT ''");
   }
   const rxCols = queryAll('PRAGMA table_info(prescriptions)').map((c) => c.name);
   if (rxCols.length > 0 && !rxCols.includes('rx_note')) {
@@ -132,22 +103,46 @@ function ensureRxHeaderColumns(queryAll, execSql) {
 }
 
 function applyOwnerPinReset(queryAll, queryOne, execSql, newPin) {
-  const cleanPin = String(newPin || '').trim();
-  if (!/^\d{4,6}$/.test(cleanPin)) {
-    return { ok: false, error: 'INVALID_PIN_FORMAT' };
+  const pinCheck = validateNewPin(newPin);
+  if (!pinCheck.ok) {
+    return { ok: false, error: pinCheck.error || 'INVALID_PIN_FORMAT' };
   }
+  const cleanPin = pinCheck.pin;
   const nonOwners = queryAll("SELECT id, name, role, pin FROM staff WHERE role != 'OWNER'");
   if (nonOwners.some((row) => verifyPin(cleanPin, row.pin))) {
     return { ok: false, error: 'DUPLICATE_PIN' };
   }
   const hashed = hashPin(cleanPin);
   const owner = queryOne("SELECT id, name, role FROM staff WHERE role = 'OWNER' ORDER BY id ASC LIMIT 1");
+  const nowIso = new Date().toISOString();
   if (owner) {
-    execSql('UPDATE staff SET pin = ? WHERE id = ?', [hashed, owner.id]);
+    execSql(
+      "UPDATE staff SET pin = ?, pin_algo = 'scrypt_v2', must_change_pin = 0, failed_attempts = 0, locked_until = 0, updated_at = ? WHERE id = ?",
+      [hashed, nowIso, owner.id]
+    );
+    clearPinLockout(execSql, ['global', 'ipc']);
+    execSql('DELETE FROM pin_lockouts');
+    recordSecurityAudit(execSql, 'OWNER_PIN_RESET', {
+      actorStaffId: owner.id,
+      actorRole: 'ADMIN_RECOVERY',
+      clientIp: 'local',
+      detail: { action: 'updated' },
+    });
     return { ok: true, action: 'updated', ownerId: owner.id, ownerName: owner.name };
   }
-  execSql("INSERT INTO staff (name, role, pin) VALUES ('Clinic Owner', 'OWNER', ?)", [hashed]);
+  execSql(
+    "INSERT INTO staff (name, role, pin, pin_algo, must_change_pin, updated_at) VALUES ('Clinic Owner', 'OWNER', ?, 'scrypt_v2', 0, ?)",
+    [hashed, nowIso]
+  );
   const inserted = queryOne("SELECT id, name, role FROM staff WHERE role = 'OWNER' ORDER BY id DESC LIMIT 1");
+  clearPinLockout(execSql, ['global', 'ipc']);
+  execSql('DELETE FROM pin_lockouts');
+  recordSecurityAudit(execSql, 'OWNER_PIN_RESET', {
+    actorStaffId: inserted ? inserted.id : null,
+    actorRole: 'ADMIN_RECOVERY',
+    clientIp: 'local',
+    detail: { action: 'inserted' },
+  });
   return {
     ok: true,
     action: 'inserted',
@@ -175,54 +170,20 @@ function buildCsvWithBom(headers, rows) {
   return BOM + [headerLine, ...bodyLines].join('\r\n');
 }
 
-function hashPin(pin) {
-  const clean = String(pin || '').trim();
-  const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(clean, salt, 64).toString('hex');
-  return `scrypt$${salt}$${derived}`;
-}
-
-function verifyPin(pin, storedValue) {
-  const clean = String(pin || '').trim();
-  const stored = String(storedValue || '');
-  if (!clean || !stored) return false;
-  if (stored.startsWith('scrypt$')) {
-    const parts = stored.split('$');
-    if (parts.length !== 3) return false;
-    const [, salt, hexHash] = parts;
-    if (!salt || !hexHash) return false;
-    try {
-      const derived = crypto.scryptSync(clean, salt, 64);
-      const expected = Buffer.from(hexHash, 'hex');
-      if (derived.length !== expected.length) return false;
-      return crypto.timingSafeEqual(derived, expected);
-    } catch {
-      return false;
-    }
-  }
-  // Legacy plaintext comparison using constant-time SHA-256 digest compare
-  const a = crypto.createHash('sha256').update(clean).digest();
-  const b = crypto.createHash('sha256').update(stored).digest();
-  return crypto.timingSafeEqual(a, b);
-}
-
 function migrateStaffPins(queryAll, execSql) {
-  const rows = queryAll('SELECT id, pin FROM staff');
+  const rows = queryAll('SELECT id, pin, must_change_pin FROM staff');
   for (const row of rows) {
-    if (row.pin && !String(row.pin).startsWith('scrypt$')) {
-      execSql('UPDATE staff SET pin = ? WHERE id = ?', [hashPin(String(row.pin)), row.id]);
+    const rawPin = String(row.pin || '');
+    const isLegacyPlain = rawPin && !rawPin.startsWith('scrypt$');
+    const isDefault = isLegacyDefaultHash(rawPin);
+    if (isLegacyPlain || (isDefault && Number(row.must_change_pin) !== 1)) {
+      const nextHash = isLegacyPlain ? hashPin(rawPin) : rawPin;
+      const nextAlgo = nextHash.startsWith('scrypt$v2$') ? 'scrypt_v2' : 'scrypt_v1';
+      execSql(
+        'UPDATE staff SET pin = ?, pin_algo = ?, must_change_pin = CASE WHEN must_change_pin = 1 OR ? = 1 THEN 1 ELSE 0 END WHERE id = ?',
+        [nextHash, nextAlgo, isDefault ? 1 : 0, row.id]
+      );
     }
-  }
-}
-
-function hasRequiredSqliteTables(candidateDb) {
-  try {
-    const res = candidateDb.exec("SELECT name FROM sqlite_master WHERE type='table'");
-    if (!res || !res.length || !Array.isArray(res[0].values)) return false;
-    const names = new Set(res[0].values.map((row) => String(row[0] || '')));
-    return REQUIRED_SQLITE_TABLES.every((tbl) => names.has(tbl));
-  } catch {
-    return false;
   }
 }
 
@@ -233,8 +194,8 @@ function buildCspHeader(isProd) {
   return [
     "default-src 'self'",
     scriptSrc,
-    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-    "font-src 'self' https://fonts.gstatic.com data:",
+    "style-src 'self' 'unsafe-inline'",
+    "font-src 'self' data:",
     "img-src 'self' data: blob:",
     "connect-src 'self' ws: wss:",
     "object-src 'none'",
@@ -253,8 +214,7 @@ function securityHeadersMiddleware(options = {}) {
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()');
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
-    const isHttps = Boolean(req.secure || String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https');
-    if (isHttps) {
+    if (req.secure) {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     }
     next();
@@ -262,11 +222,17 @@ function securityHeadersMiddleware(options = {}) {
 }
 
 function getClientIp(req) {
-  const xff = req.headers?.['x-forwarded-for'];
-  if (typeof xff === 'string' && xff.trim()) {
-    return xff.split(',')[0].trim();
-  }
-  return req.ip || req.socket?.remoteAddress || 'unknown';
+  return String(req?.socket?.remoteAddress || req?.ip || 'unknown').trim();
+}
+
+function isLoopbackIp(rawIp) {
+  const ip = String(rawIp || '').trim().toLowerCase();
+  return (
+    ip === '127.0.0.1' ||
+    ip === '::1' ||
+    ip === '::ffff:127.0.0.1' ||
+    ip === 'localhost'
+  );
 }
 
 function parseConfiguredOrigins() {
@@ -282,7 +248,7 @@ function parseConfiguredOrigins() {
 
 function isAllowedOrigin(origin, req, isElectron) {
   if (!origin) return true;
-  if (isElectron && (origin === 'file://' || origin === 'null')) return true;
+  if (isElectron && origin === 'file://') return true;
   const cleanOrigin = String(origin).trim().replace(/\/+$/, '');
   const configured = parseConfiguredOrigins();
   if (configured.has(cleanOrigin)) return true;
@@ -294,28 +260,32 @@ function isAllowedOrigin(origin, req, isElectron) {
     return false;
   }
 
-  const forwardedHost = String(req.headers?.['x-forwarded-host'] || '').split(',')[0].trim();
-  const reqHost = forwardedHost || String(req.headers?.host || '').trim();
+  const reqHost = String(req.headers?.host || '').trim();
   if (reqHost && parsedOrigin.host.toLowerCase() === reqHost.toLowerCase()) {
+    return true;
+  }
+  const forwardedHost = String(req.headers?.['x-forwarded-host'] || '').split(',')[0].trim();
+  if (forwardedHost && parsedOrigin.host.toLowerCase() === forwardedHost.toLowerCase()) {
     return true;
   }
   return false;
 }
 
-function getLanUrls(port) {
+function getLanUrls(port, protocol = 'http') {
   const urls = [];
   const nets = os.networkInterfaces();
   for (const name of Object.keys(nets)) {
     for (const net of nets[name] || []) {
       const isV4 = net.family === 'IPv4' || net.family === 4;
       if (isV4 && !net.internal && net.address) {
-        urls.push(`http://${net.address}:${port}`);
+        urls.push(`${protocol}://${net.address}:${port}`);
       }
     }
   }
   return Array.from(new Set(urls));
 }
 
+// Privacy-preserving public projection: NEVER exposes patient names, mobile, allergies, or complaints
 function sanitizeQueueForPublic(queueState) {
   if (!queueState) return null;
   const stripEntry = (e) =>
@@ -324,7 +294,6 @@ function sanitizeQueueForPublic(queueState) {
           id: e.id,
           token_number: e.token_number,
           visit_date: e.visit_date,
-          full_name: e.full_name,
           status: e.status,
           called_at: e.called_at || null,
         }
@@ -356,8 +325,38 @@ function sanitizePublicConfig(cfg) {
   };
 }
 
+function sha256Hex(val) {
+  return crypto.createHash('sha256').update(String(val || '')).digest('hex');
+}
+
 function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
-  const { queryAll, queryOne, execSql, exportDbBytes, replaceDbBytes, getDataInfo, port = 3000, isElectron = false } = dbAdapter;
+  const {
+    queryAll,
+    queryOne,
+    execSql,
+    runInTransaction,
+    exportDbBytes,
+    exportEncryptedBackupBytes,
+    restoreFromBuffer,
+    replaceDbBytes,
+    getDataInfo,
+    port = 3000,
+    httpsPort = null,
+    isElectron = false,
+  } = dbAdapter;
+
+  const adapter = {
+    queryAll,
+    queryOne,
+    execSql,
+    runInTransaction:
+      typeof runInTransaction === 'function'
+        ? runInTransaction
+        : (fn) => fn(),
+  };
+
+  const sessionSecret = String(options.sessionSecret || process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex'));
+  const setupClaimToken = String(options.setupClaimToken || crypto.randomBytes(12).toString('hex').slice(0, 12).toUpperCase());
 
   if (typeof app.disable === 'function') {
     app.disable('x-powered-by');
@@ -367,16 +366,14 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
   ensureInstallationCode(queryAll, queryOne, execSql, process.env.CLINIC_INSTALL_CODE || '');
   ensureRxHeaderColumns(queryAll, execSql);
 
-  const revokedTokens = new Map(); // jti -> exp
-  const loginFailures = new Map(); // ip -> { count, resetAt, lockedUntil }
-  const apiRateBuckets = new Map(); // key -> { count, resetAt }
+  const apiRateBuckets = new Map();
+  const lastSeenUpdateCache = new Map();
 
   function checkRateLimit(store, key, maxRequests, windowMs) {
     const now = Date.now();
     const existing = store.get(key);
     if (!existing || existing.resetAt <= now) {
-      const next = { count: 1, resetAt: now + windowMs };
-      store.set(key, next);
+      store.set(key, { count: 1, resetAt: now + windowMs });
       return { allowed: true, retryAfterSeconds: 0 };
     }
     if (existing.count >= maxRequests) {
@@ -389,53 +386,140 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     return { allowed: true, retryAfterSeconds: 0 };
   }
 
-  function signSessionToken(user) {
+  function signTokenPayload(payloadObj) {
+    const encoded = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
+    const sig = crypto.createHmac('sha256', sessionSecret).update(encoded).digest('base64url');
+    return `${encoded}.${sig}`;
+  }
+
+  function verifySignedPayload(rawToken) {
+    if (!rawToken || typeof rawToken !== 'string') return null;
+    const parts = rawToken.split('.');
+    if (parts.length !== 2) return null;
+    const [encoded, sig] = parts;
+    if (!encoded || !sig) return null;
+    const expected = crypto.createHmac('sha256', sessionSecret).update(encoded).digest('base64url');
+    const a = Buffer.from(sig);
+    const b = Buffer.from(expected);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    try {
+      return JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+    } catch {
+      return null;
+    }
+  }
+
+  function createStaffSession(user, deviceId = '') {
     const jti = crypto.randomUUID();
     const now = Date.now();
-    const payload = {
+    const exp = now + TOKEN_TTL_MS;
+    execSql(
+      `INSERT INTO auth_sessions (jti, staff_id, role, device_id, issued_at, last_seen_at, expires_at, revoked_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
+      [jti, Number(user.id), String(user.role), String(deviceId || ''), now, now, exp]
+    );
+    return signTokenPayload({
+      kind: 'staff',
       id: Number(user.id),
       name: String(user.name || ''),
       role: String(user.role || 'RECEPTION'),
+      deviceId: String(deviceId || ''),
       jti,
       iat: now,
-      exp: now + TOKEN_TTL_MS,
-    };
-    const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
-    const sig = crypto.createHmac('sha256', SESSION_SECRET).update(encoded).digest('base64url');
-    return `${encoded}.${sig}`;
+      exp,
+    });
   }
 
   function verifySessionToken(authHeader) {
     if (!authHeader || typeof authHeader !== 'string') return null;
     const match = authHeader.match(/^Bearer\s+([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/);
     if (!match) return null;
-    const [encoded, sig] = match[1].split('.');
-    if (!encoded || !sig) return null;
-    const expected = crypto.createHmac('sha256', SESSION_SECRET).update(encoded).digest('base64url');
-    const a = Buffer.from(sig);
-    const b = Buffer.from(expected);
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
-    try {
-      const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
-      if (!payload || !payload.exp || payload.exp < Date.now()) return null;
-      if (payload.jti && revokedTokens.has(payload.jti)) return null;
-      const liveStaff = queryOne('SELECT id, name, role FROM staff WHERE id = ?', [Number(payload.id)]);
-      if (!liveStaff || liveStaff.role !== payload.role) return null;
-      return {
-        id: Number(liveStaff.id),
-        name: String(liveStaff.name || ''),
-        role: String(liveStaff.role),
-        jti: payload.jti || null,
-        exp: payload.exp,
-      };
-    } catch {
+    const payload = verifySignedPayload(match[1]);
+    if (!payload || payload.kind !== 'staff' || !payload.jti) return null;
+    const now = Date.now();
+    if (!payload.exp || payload.exp < now) return null;
+
+    const sess = queryOne('SELECT * FROM auth_sessions WHERE jti = ?', [payload.jti]);
+    if (!sess || Number(sess.revoked_at) > 0 || Number(sess.expires_at) < now) return null;
+    if (now - Number(sess.last_seen_at || 0) > SESSION_IDLE_MS) {
+      execSql('UPDATE auth_sessions SET revoked_at = ? WHERE jti = ?', [now, payload.jti]);
       return null;
     }
+
+    if (sess.device_id) {
+      const dev = queryOne('SELECT revoked_at FROM paired_devices WHERE id = ?', [sess.device_id]);
+      if (!dev || Number(dev.revoked_at) > 0) {
+        return null;
+      }
+    }
+
+    const liveStaff = queryOne('SELECT id, name, role, must_change_pin FROM staff WHERE id = ?', [Number(payload.id)]);
+    if (!liveStaff || liveStaff.role !== payload.role) return null;
+
+    // Throttle disk persistence of last_seen_at to at most once every 60 seconds per session
+    const prevCached = lastSeenUpdateCache.get(payload.jti) || Number(sess.last_seen_at || 0);
+    if (now - prevCached > 60 * 1000) {
+      lastSeenUpdateCache.set(payload.jti, now);
+      try {
+        execSql('UPDATE auth_sessions SET last_seen_at = ? WHERE jti = ?', [now, payload.jti]);
+      } catch {
+        // ignore idle touch errors
+      }
+    }
+
+    return {
+      id: Number(liveStaff.id),
+      name: String(liveStaff.name || ''),
+      role: String(liveStaff.role),
+      must_change_pin: Number(liveStaff.must_change_pin) === 1,
+      deviceId: sess.device_id || '',
+      jti: payload.jti,
+      exp: Number(sess.expires_at),
+    };
   }
 
-  app.use(securityHeadersMiddleware());
+  function signTvDisplayToken() {
+    const now = Date.now();
+    return signTokenPayload({
+      kind: 'tv',
+      iat: now,
+      exp: now + TV_TOKEN_TTL_MS,
+    });
+  }
 
-  // Strict CORS + Origin CSRF protection on /api/*
+  function verifyTvDisplayToken(rawToken) {
+    const payload = verifySignedPayload(rawToken);
+    return Boolean(payload && payload.kind === 'tv' && Number(payload.exp) >= Date.now());
+  }
+
+  function verifyPairedDeviceCredential(headerVal) {
+    const raw = String(headerVal || '').trim();
+    if (!raw || !raw.includes(':')) return null;
+    const sep = raw.indexOf(':');
+    const deviceId = raw.slice(0, sep).trim();
+    const secret = raw.slice(sep + 1).trim();
+    if (!deviceId || !secret) return null;
+    const row = queryOne('SELECT * FROM paired_devices WHERE id = ? AND revoked_at = 0', [deviceId]);
+    if (!row) return null;
+    const expectedHash = Buffer.from(String(row.secret_hash || ''), 'hex');
+    const actualHash = Buffer.from(sha256Hex(secret), 'hex');
+    if (expectedHash.length !== actualHash.length || !crypto.timingSafeEqual(expectedHash, actualHash)) {
+      return null;
+    }
+    return {
+      id: row.id,
+      label: row.label,
+      deviceType: row.device_type,
+    };
+  }
+
+  function revokeSessionByJti(jti) {
+    if (!jti) return;
+    execSql('UPDATE auth_sessions SET revoked_at = ? WHERE jti = ?', [Date.now(), jti]);
+  }
+
+  app.use(securityHeadersMiddleware({ isProduction: options.isProduction }));
+
   app.use('/api', (req, res, next) => {
     const origin = req.headers.origin;
     if (origin && !isAllowedOrigin(origin, req, isElectron)) {
@@ -451,7 +535,7 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, X-Clinic-Device');
       res.setHeader('Access-Control-Max-Age', '600');
     }
     if (req.method === 'OPTIONS') {
@@ -479,29 +563,39 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     return next();
   });
 
-  app.use('/api', express.json({ limit: '15mb' }));
+  app.use('/api', express.json({ limit: '20mb' }));
 
   const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
-  httpServer.on('upgrade', (request, socket, head) => {
-    let pathname = '';
-    try {
-      pathname = new URL(request.url || '/', 'http://localhost').pathname;
-    } catch {
-      pathname = '';
-    }
-    if (pathname === '/ws') {
-      const origin = request.headers.origin;
-      if (origin && !isAllowedOrigin(origin, request, isElectron)) {
-        logSecurityEvent('WS_ORIGIN_BLOCKED', { origin, remote: request.socket?.remoteAddress || 'unknown' });
-        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-        socket.destroy();
-        return;
+
+  function attachUpgradeHandler(serverInstance) {
+    if (!serverInstance || typeof serverInstance.on !== 'function') return;
+    serverInstance.on('upgrade', (request, socket, head) => {
+      let pathname = '';
+      try {
+        pathname = new URL(request.url || '/', 'http://localhost').pathname;
+      } catch {
+        pathname = '';
       }
-      wss.handleUpgrade(request, socket, head, (ws) => {
-        wss.emit('connection', ws, request);
-      });
-    }
-  });
+      if (pathname === '/ws') {
+        const origin = request.headers.origin;
+        if (origin && !isAllowedOrigin(origin, request, isElectron)) {
+          logSecurityEvent('WS_ORIGIN_BLOCKED', { origin, remote: request.socket?.remoteAddress || 'unknown' });
+          socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        wss.handleUpgrade(request, socket, head, (ws) => {
+          wss.emit('connection', ws, request);
+        });
+      }
+    });
+  }
+
+  attachUpgradeHandler(httpServer);
+  if (options.httpsServer) {
+    attachUpgradeHandler(options.httpsServer);
+  }
+
   const clientMeta = new Map();
 
   function getDeviceSummary() {
@@ -510,13 +604,14 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     let mobile = 0;
     const devices = [];
     for (const [ws, meta] of clientMeta.entries()) {
-      if (ws.readyState !== 1) continue;
+      if (ws.readyState !== 1 || !meta.authenticated) continue;
       if (meta.deviceType === 'TV') tv += 1;
       else if (meta.deviceType === 'MOBILE') mobile += 1;
       else pc += 1;
       devices.push({
         id: meta.id,
         deviceType: meta.deviceType,
+        deviceId: meta.deviceId || null,
         role: meta.role || null,
         connectedAt: meta.connectedAt,
       });
@@ -527,7 +622,7 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
   function broadcastWs(type, payload, authenticatedOnly = false) {
     const msg = JSON.stringify({ type, payload, ts: Date.now() });
     for (const [ws, meta] of clientMeta.entries()) {
-      if (ws.readyState !== 1) continue;
+      if (ws.readyState !== 1 || !meta.authenticated) continue;
       if (authenticatedOnly && !meta.user) continue;
       try {
         ws.send(msg);
@@ -579,7 +674,7 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     const fullState = getQueueState();
     const publicState = sanitizeQueueForPublic(fullState);
     for (const [ws, meta] of clientMeta.entries()) {
-      if (ws.readyState !== 1) continue;
+      if (ws.readyState !== 1 || !meta.authenticated) continue;
       const isAuthenticatedStaff = Boolean(meta.user);
       try {
         ws.send(
@@ -593,14 +688,16 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
         // ignore
       }
     }
-    if (extraAnnounce) {
+    if (extraAnnounce && extraAnnounce.token_number) {
+      // Token-only voice announcement on public LAN WebSocket (NO full_name!)
       broadcastWs('tv:announce', {
+        announceId: crypto.randomUUID(),
+        id: extraAnnounce.id || null,
         token_number: extraAnnounce.token_number,
-        full_name: extraAnnounce.full_name || '',
         force: Boolean(extraAnnounce.force),
       });
     }
-    options.onQueueChanged?.(fullState);
+    options.onQueueChanged?.(fullState, publicState);
     return fullState;
   }
 
@@ -608,7 +705,7 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     const staffCfg = getConfig(false);
     const publicCfg = sanitizePublicConfig(staffCfg);
     for (const [ws, meta] of clientMeta.entries()) {
-      if (ws.readyState !== 1) continue;
+      if (ws.readyState !== 1 || !meta.authenticated) continue;
       try {
         ws.send(
           JSON.stringify({
@@ -621,20 +718,40 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
         // ignore
       }
     }
-    options.onConfigChanged?.(staffCfg);
+    options.onConfigChanged?.(staffCfg, publicCfg);
     return staffCfg;
   }
 
-  wss.on('connection', (ws) => {
+  wss.on('connection', (ws, request) => {
+    const remoteIp = String(request?.socket?.remoteAddress || 'unknown');
     const meta = {
       id: crypto.randomUUID(),
+      remoteIp,
       deviceType: 'PC',
+      deviceId: '',
       role: null,
       user: null,
+      authenticated: false,
+      isAlive: true,
       connectedAt: new Date().toISOString(),
     };
     clientMeta.set(ws, meta);
-    broadcastWs('devices:presence', getDeviceSummary(), true);
+
+    // Require authentication hello frame within 5 seconds
+    const authTimeout = setTimeout(() => {
+      if (!meta.authenticated && ws.readyState === 1) {
+        logSecurityEvent('WS_AUTH_TIMEOUT', { ip: remoteIp });
+        try {
+          ws.close(4401, 'AUTH_REQUIRED');
+        } catch {
+          ws.terminate();
+        }
+      }
+    }, 5000);
+
+    ws.on('pong', () => {
+      meta.isAlive = true;
+    });
 
     ws.on('message', (raw) => {
       try {
@@ -642,20 +759,57 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
         if (msg.type === 'hello') {
           const dt = String(msg.deviceType || 'PC').toUpperCase();
           meta.deviceType = ['PC', 'TV', 'MOBILE'].includes(dt) ? dt : 'PC';
+
+          let authenticated = false;
           if (msg.token) {
             const verified = verifySessionToken(`Bearer ${msg.token}`);
             if (verified) {
               meta.user = verified;
               meta.role = verified.role;
-            } else {
-              meta.user = null;
-              meta.role = null;
+              meta.deviceId = verified.deviceId || '';
+              authenticated = true;
             }
-          } else {
-            meta.user = null;
-            meta.role = null;
           }
+
+          if (!authenticated && msg.deviceCredential) {
+            const paired = verifyPairedDeviceCredential(msg.deviceCredential);
+            if (paired) {
+              meta.deviceId = paired.id;
+              authenticated = true;
+            }
+          }
+
+          if (!authenticated && msg.tvToken && verifyTvDisplayToken(msg.tvToken)) {
+            meta.user = null;
+            meta.role = 'PUBLIC_DISPLAY';
+            authenticated = true;
+          }
+
+          if (!authenticated && isLoopbackIp(remoteIp) && (meta.deviceType === 'TV' || meta.deviceType === 'MOBILE')) {
+            meta.user = null;
+            meta.role = 'PUBLIC_DISPLAY';
+            authenticated = true;
+          }
+
+          if (!authenticated) {
+            logSecurityEvent('WS_AUTH_REJECTED', { ip: remoteIp, deviceType: meta.deviceType });
+            ws.close(4401, 'UNAUTHORIZED');
+            return;
+          }
+
+          meta.authenticated = true;
+          clearTimeout(authTimeout);
           broadcastWs('devices:presence', getDeviceSummary(), true);
+
+          // Push immediate initial snapshot for authenticated WS connection
+          const fullState = getQueueState();
+          ws.send(
+            JSON.stringify({
+              type: 'queue:updated',
+              payload: meta.user ? fullState : sanitizeQueueForPublic(fullState),
+              ts: Date.now(),
+            })
+          );
         }
       } catch {
         // ignore malformed client frame
@@ -663,6 +817,7 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     });
 
     ws.on('close', () => {
+      clearTimeout(authTimeout);
       clientMeta.delete(ws);
       broadcastWs('devices:presence', getDeviceSummary(), true);
     });
@@ -670,84 +825,45 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
 
   const keepAlive = setInterval(() => {
     const now = Date.now();
-    for (const [jti, exp] of revokedTokens.entries()) {
-      if (exp < now) revokedTokens.delete(jti);
-    }
-    for (const [ip, rec] of loginFailures.entries()) {
-      if (rec.resetAt <= now && (!rec.lockedUntil || rec.lockedUntil <= now)) {
-        loginFailures.delete(ip);
-      }
-    }
     for (const [key, rec] of apiRateBuckets.entries()) {
       if (rec.resetAt <= now) apiRateBuckets.delete(key);
     }
-    for (const [ws] of clientMeta.entries()) {
-      if (ws.readyState === 1) {
-        try {
-          ws.ping();
-        } catch {
-          // ignore
-        }
+    for (const [jti, ts] of lastSeenUpdateCache.entries()) {
+      if (now - ts > SESSION_IDLE_MS) lastSeenUpdateCache.delete(jti);
+    }
+    for (const [ws, meta] of clientMeta.entries()) {
+      if (ws.readyState !== 1) continue;
+      if (!meta.isAlive) {
+        ws.terminate();
+        continue;
+      }
+      meta.isAlive = false;
+      try {
+        ws.ping();
+      } catch {
+        // ignore
       }
     }
   }, 25000);
   httpServer.on('close', () => clearInterval(keepAlive));
+  if (options.httpsServer) {
+    options.httpsServer.on('close', () => clearInterval(keepAlive));
+  }
 
   function ensureRxTemplatesTable() {
     const existing = queryOne("SELECT name FROM sqlite_master WHERE type='table' AND name='rx_templates'");
-    execSql(`
-      CREATE TABLE IF NOT EXISTS rx_templates (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        name TEXT NOT NULL,
-        diagnosis TEXT DEFAULT '',
-        medicines_json TEXT DEFAULT '[]',
-        advice TEXT DEFAULT '',
-        followup_days INTEGER DEFAULT 0,
-        created_at TEXT DEFAULT CURRENT_TIMESTAMP
-      )
-    `);
-    const cntRow = queryOne('SELECT COUNT(*) AS cnt FROM rx_templates');
-    if (!existing || !cntRow || Number(cntRow.cnt) === 0) {
-      if (!existing) {
-        const defaults = [
-          {
-            name: 'Viral Fever & Body Ache',
-            diagnosis: 'Acute Viral Pyrexia',
-            medicines: [
-              { medicine_name: 'Paracetamol 650mg', dosage: '1-0-1', timing: 'after_food', duration_days: 3, qty: 6 },
-              { medicine_name: 'Pantoprazole 40mg', dosage: '1-0-0', timing: 'before_food', duration_days: 3, qty: 3 },
-            ],
-            advice: 'Plenty of oral fluids and complete rest.',
-            followup_days: 3,
-          },
-          {
-            name: 'Upper Respiratory Infection',
-            diagnosis: 'Acute Upper Respiratory Infection',
-            medicines: [
-              { medicine_name: 'Azithromycin 500mg', dosage: '1-0-0', timing: 'after_food', duration_days: 3, qty: 3 },
-              { medicine_name: 'Cetirizine 10mg', dosage: '0-0-1', timing: 'at_night', duration_days: 5, qty: 5 },
-              { medicine_name: 'Paracetamol 650mg', dosage: '1-0-1', timing: 'after_food', duration_days: 3, qty: 6 },
-            ],
-            advice: 'Warm salt water gargles twice daily; avoid cold beverages.',
-            followup_days: 4,
-          },
-          {
-            name: 'Acute Gastritis / Acidity',
-            diagnosis: 'Acid Peptic Disease / Gastritis',
-            medicines: [
-              { medicine_name: 'Pantoprazole 40mg', dosage: '1-0-0', timing: 'before_food', duration_days: 7, qty: 7 },
-            ],
-            advice: 'Avoid spicy/oily food and eat small frequent meals.',
-            followup_days: 7,
-          },
-        ];
-        for (const tpl of defaults) {
-          execSql(
-            `INSERT INTO rx_templates (name, diagnosis, medicines_json, advice, followup_days) VALUES (?, ?, ?, ?, ?)`,
-            [tpl.name, tpl.diagnosis, JSON.stringify(tpl.medicines), tpl.advice, tpl.followup_days]
-          );
-        }
-      }
+    if (!existing) {
+      execSql(`
+        CREATE TABLE IF NOT EXISTS rx_templates (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL,
+          diagnosis TEXT DEFAULT '',
+          medicines_json TEXT DEFAULT '[]',
+          advice TEXT DEFAULT '',
+          followup_days INTEGER DEFAULT 0,
+          created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+      `);
     }
   }
 
@@ -773,7 +889,8 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
          rx.advice,
          rx.rx_note,
          rx.followup_days,
-         rx.medicine_charges
+         rx.medicine_charges,
+         rx.is_locked
        FROM queue_tokens q
        LEFT JOIN prescriptions rx ON rx.queue_id = q.id
        WHERE q.patient_id = ?
@@ -799,7 +916,8 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
          advice,
          rx_note,
          followup_days,
-         medicine_charges
+         medicine_charges,
+         is_locked
        FROM prescriptions
        WHERE patient_id = ? AND queue_id IS NULL
        ORDER BY visit_date DESC, id DESC`,
@@ -849,15 +967,61 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     return next();
   }
 
-  // Minimal public bootstrap for TV (?tv=1), Patient QR (?token=N), and Staff Login screen
-  app.get('/api/public/bootstrap', (_req, res) => {
-    const config = sanitizePublicConfig(getConfig(false));
+  function handleRuleError(res, err) {
+    if (err instanceof BusinessRuleError) {
+      return res.status(err.status).json({ ok: false, error: err.code, ...err.meta });
+    }
+    if (String(err?.message || '').includes('UNIQUE constraint failed')) {
+      return res.status(409).json({ ok: false, error: 'DUPLICATE_RECORD' });
+    }
+    throw err;
+  }
+
+  function getAppMode() {
+    return typeof options.getAppMode === 'function' ? options.getAppMode() : 'production';
+  }
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, mode: getAppMode() });
+  });
+
+  // Minimal public bootstrap for TV (?tv=1), Patient QR (?token=N), Setup Wizard, and Staff Login screen
+  app.get('/api/public/bootstrap', (req, res) => {
+    const ip = getClientIp(req);
+    const cfgRow = getConfig(false);
+    const ownerRow = queryOne("SELECT COUNT(*) AS cnt FROM staff WHERE role = 'OWNER'");
+    const isFirstRun = !cfgRow || Number(cfgRow.is_setup_complete) === 0 || Number(ownerRow?.cnt || 0) === 0;
+    const isLoopback = isLoopbackIp(ip);
+    const devCred = req.headers['x-clinic-device'];
+    const isDevicePaired = isLoopback || Boolean(verifyPairedDeviceCredential(devCred));
+    const config = sanitizePublicConfig(cfgRow);
     const queueState = sanitizeQueueForPublic(getQueueState());
+
     res.json({
       ok: true,
+      mode: getAppMode(),
+      isFirstRun,
+      isLoopback,
+      requireSetupClaimCode: isFirstRun && !isLoopback,
+      requireDevicePairing: !isLoopback && !isDevicePaired,
+      isDevicePaired,
+      tlsEnabled: Boolean(options.httpsServer),
+      httpsPort: httpsPort || null,
+      tvToken: signTvDisplayToken(),
       config,
       queueState,
     });
+  });
+
+  // Download Clinic Local Root CA for LAN HTTPS device trust
+  app.get('/api/certs/root.crt', (_req, res) => {
+    const caPath = typeof options.getRootCaPath === 'function' ? options.getRootCaPath() : null;
+    if (!caPath || !fs.existsSync(caPath)) {
+      return res.status(404).json({ ok: false, error: 'CA_CERT_NOT_AVAILABLE' });
+    }
+    res.setHeader('Content-Type', 'application/x-x509-ca-cert');
+    res.setHeader('Content-Disposition', 'attachment; filename="clinic-manager-root-ca.crt"');
+    return res.send(fs.readFileSync(caPath));
   });
 
   app.get('/api/config', requireStaff(['OWNER', 'RECEPTION', 'DOCTOR', 'PHARMACY']), (req, res) => {
@@ -866,84 +1030,186 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
   });
 
   app.get('/api/network-info', requireStaff(['OWNER', 'RECEPTION', 'DOCTOR', 'PHARMACY']), (req, res) => {
-    const lanUrls = getLanUrls(port);
+    const httpUrls = getLanUrls(port, 'http');
+    const httpsUrls = httpsPort ? getLanUrls(httpsPort, 'https') : [];
     const reqHost = req.get('host');
-    const reqProto = req.headers['x-forwarded-proto'] || req.protocol || 'http';
+    const reqProto = req.secure ? 'https' : 'http';
     const currentOrigin = reqHost ? `${reqProto}://${reqHost}` : null;
     res.json({
       ok: true,
       isElectron,
+      mode: getAppMode(),
       port,
-      lanUrls,
+      httpsPort: httpsPort || null,
+      tlsEnabled: Boolean(options.httpsServer),
+      lanUrls: httpsUrls.length > 0 ? [...httpsUrls, ...httpUrls] : httpUrls,
+      httpUrls,
+      httpsUrls,
       currentOrigin,
       devices: getDeviceSummary(),
     });
   });
 
+  // Mode switcher (Production vs Demo) with strict isolation
+  app.post('/api/mode', sensitiveRateLimit, async (req, res) => {
+    const targetMode = req.body?.mode === 'demo' ? 'demo' : req.body?.mode === 'production' ? 'production' : '';
+    if (!targetMode) {
+      return res.status(400).json({ ok: false, error: 'INVALID_MODE' });
+    }
+    if (typeof options.switchAppMode !== 'function') {
+      return res.status(501).json({ ok: false, error: 'MODE_SWITCH_NOT_SUPPORTED' });
+    }
+
+    const ip = getClientIp(req);
+    const isLoopback = isLoopbackIp(ip);
+    const currentMode = getAppMode();
+    const ownerRow = queryOne("SELECT COUNT(*) AS cnt FROM staff WHERE role = 'OWNER'");
+    const isFirstRun = Number(ownerRow?.cnt || 0) === 0;
+    const user = verifySessionToken(req.headers.authorization);
+
+    const canSwitchUnauthOnHost = isLoopback && (isFirstRun || currentMode === 'demo');
+    if (!canSwitchUnauthOnHost && (!user || user.role !== 'OWNER')) {
+      return res.status(403).json({ ok: false, error: 'OWNER_REQUIRED' });
+    }
+
+    const result = await options.switchAppMode(targetMode);
+    if (!result || !result.ok) {
+      return res.status(500).json({ ok: false, error: result?.error || 'MODE_SWITCH_FAILED' });
+    }
+    emitQueueUpdated();
+    emitConfigUpdated();
+    return res.json({ ok: true, mode: getAppMode() });
+  });
+
   app.post('/api/auth/login', (req, res) => {
     const ip = getClientIp(req);
-    const now = Date.now();
-    const failState = loginFailures.get(ip);
-    if (failState && failState.lockedUntil && failState.lockedUntil > now) {
-      const retryAfterSeconds = Math.max(1, Math.ceil((failState.lockedUntil - now) / 1000));
-      res.setHeader('Retry-After', String(retryAfterSeconds));
+    const isLoopback = isLoopbackIp(ip);
+    const lockKeys = [`ip:${ip}`, 'global'];
+    const lockedSec = checkPinLockout(queryOne, lockKeys);
+    if (lockedSec > 0) {
+      res.setHeader('Retry-After', String(lockedSec));
       logSecurityEvent('AUTH_LOCKED_ATTEMPT', { ip });
-      return res.status(429).json({ ok: false, error: 'RATE_LIMITED', retryAfterSeconds });
+      return res.status(429).json({ ok: false, error: 'RATE_LIMITED', retryAfterSeconds: lockedSec });
+    }
+
+    let pairedDevice = null;
+    if (!isLoopback) {
+      pairedDevice = verifyPairedDeviceCredential(req.headers['x-clinic-device']);
+      if (!pairedDevice) {
+        logSecurityEvent('AUTH_DEVICE_NOT_PAIRED', { ip });
+        return res.status(403).json({ ok: false, error: 'DEVICE_PAIRING_REQUIRED' });
+      }
     }
 
     const pin = String(req.body?.pin || '').trim();
-    if (!/^\d{4,6}$/.test(pin)) {
-      recordLoginFailure(ip);
+    if (!validateLoginPinFormat(pin)) {
+      const failLock = recordPinFailure(queryOne, execSql, lockKeys);
+      recordSecurityAudit(execSql, 'AUTH_FAILED', { clientIp: ip, detail: { reason: 'FORMAT' } });
+      if (failLock > 0) {
+        res.setHeader('Retry-After', String(failLock));
+        return res.status(429).json({ ok: false, error: 'RATE_LIMITED', retryAfterSeconds: failLock });
+      }
       return res.status(400).json({ ok: false, error: 'INVALID_PIN_FORMAT' });
     }
 
-    const staffRows = queryAll('SELECT id, name, role, pin FROM staff ORDER BY id ASC');
-    let matchedUser = null;
+    const staffRows = queryAll('SELECT id, name, role, pin, must_change_pin FROM staff ORDER BY id ASC');
+    let matchedRow = null;
     for (const row of staffRows) {
       if (verifyPin(pin, row.pin)) {
-        matchedUser = { id: row.id, name: row.name, role: row.role };
-        if (!String(row.pin || '').startsWith('scrypt$')) {
-          execSql('UPDATE staff SET pin = ? WHERE id = ?', [hashPin(pin), row.id]);
-        }
+        matchedRow = row;
         break;
       }
     }
 
-    if (!matchedUser) {
-      const locked = recordLoginFailure(ip);
-      if (locked) {
-        res.setHeader('Retry-After', String(locked));
-        return res.status(429).json({ ok: false, error: 'RATE_LIMITED', retryAfterSeconds: locked });
+    if (!matchedRow) {
+      const failLock = recordPinFailure(queryOne, execSql, lockKeys);
+      recordSecurityAudit(execSql, 'AUTH_FAILED', { clientIp: ip, detail: { reason: 'BAD_PIN' } });
+      if (failLock > 0) {
+        res.setHeader('Retry-After', String(failLock));
+        return res.status(429).json({ ok: false, error: 'RATE_LIMITED', retryAfterSeconds: failLock });
       }
       return res.status(401).json({ ok: false, error: 'INVALID_PIN' });
     }
 
-    loginFailures.delete(ip);
-    const token = signSessionToken(matchedUser);
+    // Upgrade non-v2 PIN hashes silently on successful login
+    if (!String(matchedRow.pin || '').startsWith('scrypt$v2$')) {
+      execSql("UPDATE staff SET pin = ?, pin_algo = 'scrypt_v2', updated_at = ? WHERE id = ?", [
+        hashPin(pin),
+        new Date().toISOString(),
+        matchedRow.id,
+      ]);
+    }
+    if (pairedDevice) {
+      execSql('UPDATE paired_devices SET last_seen_at = CURRENT_TIMESTAMP WHERE id = ?', [pairedDevice.id]);
+    }
+
+    clearPinLockout(execSql, lockKeys);
+    const mustChangePin = Number(matchedRow.must_change_pin) === 1 || isLegacyDefaultHash(matchedRow.pin);
+    const matchedUser = {
+      id: Number(matchedRow.id),
+      name: String(matchedRow.name),
+      role: String(matchedRow.role),
+      must_change_pin: mustChangePin,
+    };
+    const token = createStaffSession(matchedUser, pairedDevice ? pairedDevice.id : '');
+    recordSecurityAudit(execSql, 'AUTH_SUCCESS', {
+      actorStaffId: matchedUser.id,
+      actorRole: matchedUser.role,
+      clientIp: ip,
+      detail: { deviceId: pairedDevice?.id || 'host', mustChangePin },
+    });
     return res.json({ ok: true, user: matchedUser, token });
   });
 
-  function recordLoginFailure(ip) {
-    const now = Date.now();
-    const windowMs = 15 * 60 * 1000;
-    const prev = loginFailures.get(ip);
-    const state = !prev || prev.resetAt <= now ? { count: 0, resetAt: now + windowMs, lockedUntil: 0 } : prev;
-    state.count += 1;
-    if (state.count >= 5) {
-      state.lockedUntil = now + windowMs;
-      loginFailures.set(ip, state);
-      logSecurityEvent('AUTH_LOCKOUT', { ip, attempts: state.count });
-      return Math.ceil(windowMs / 1000);
+  app.post('/api/auth/change-pin', requireStaff(), sensitiveRateLimit, (req, res) => {
+    const currentPin = String(req.body?.currentPin || '').trim();
+    const newPinCheck = validateNewPin(req.body?.newPin);
+    if (!newPinCheck.ok) {
+      return res.status(400).json({ ok: false, error: newPinCheck.error || 'PIN_TOO_WEAK' });
     }
-    loginFailures.set(ip, state);
-    logSecurityEvent('AUTH_FAILED', { ip, attempts: state.count });
-    return 0;
-  }
+
+    const selfRow = queryOne('SELECT id, name, role, pin FROM staff WHERE id = ?', [req.staffUser.id]);
+    if (!selfRow || !verifyPin(currentPin, selfRow.pin)) {
+      return res.status(401).json({ ok: false, error: 'INVALID_CURRENT_PIN' });
+    }
+    if (verifyPin(newPinCheck.pin, selfRow.pin)) {
+      return res.status(400).json({ ok: false, error: 'PIN_MUST_DIFFER' });
+    }
+    const others = queryAll('SELECT id, pin FROM staff WHERE id != ?', [selfRow.id]);
+    if (others.some((row) => verifyPin(newPinCheck.pin, row.pin))) {
+      return res.status(409).json({ ok: false, error: 'DUPLICATE_PIN' });
+    }
+
+    execSql(
+      "UPDATE staff SET pin = ?, pin_algo = 'scrypt_v2', must_change_pin = 0, updated_at = ? WHERE id = ?",
+      [hashPin(newPinCheck.pin), new Date().toISOString(), selfRow.id]
+    );
+    // Revoke other active sessions for this user
+    execSql(
+      'UPDATE auth_sessions SET revoked_at = ? WHERE staff_id = ? AND jti != ? AND revoked_at = 0',
+      [Date.now(), selfRow.id, req.staffUser.jti]
+    );
+    recordSecurityAudit(execSql, 'STAFF_PIN_ROTATED', {
+      actorStaffId: selfRow.id,
+      actorRole: selfRow.role,
+      clientIp: getClientIp(req),
+      detail: {},
+    });
+    return res.json({
+      ok: true,
+      user: {
+        id: Number(selfRow.id),
+        name: String(selfRow.name),
+        role: String(selfRow.role),
+        must_change_pin: false,
+      },
+    });
+  });
 
   app.post('/api/auth/logout', (req, res) => {
     const user = verifySessionToken(req.headers.authorization);
     if (user && user.jti) {
-      revokedTokens.set(user.jti, user.exp);
+      revokeSessionByJti(user.jti);
       for (const [, meta] of clientMeta.entries()) {
         if (meta.user && meta.user.jti === user.jti) {
           meta.user = null;
@@ -951,22 +1217,39 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
         }
       }
       broadcastWs('devices:presence', getDeviceSummary(), true);
-      logSecurityEvent('AUTH_LOGOUT', { ip: getClientIp(req), role: user.role });
+      recordSecurityAudit(execSql, 'AUTH_LOGOUT', {
+        actorStaffId: user.id,
+        actorRole: user.role,
+        clientIp: getClientIp(req),
+      });
     }
     return res.json({ ok: true });
   });
 
   app.post('/api/auth/setup', sensitiveRateLimit, (req, res) => {
+    const ip = getClientIp(req);
+    const isLoopback = isLoopbackIp(ip);
     const currentCfg = getConfig(false);
-    const isFirstRun = !currentCfg || Number(currentCfg.is_setup_complete) === 0;
+    const ownerRow = queryOne("SELECT COUNT(*) AS cnt FROM staff WHERE role = 'OWNER'");
+    const hasOwner = Number(ownerRow?.cnt || 0) > 0;
+    const isFirstRun = !currentCfg || Number(currentCfg.is_setup_complete) === 0 || !hasOwner;
+    const p = req.body || {};
+
+    let signedInOwner = null;
     if (!isFirstRun) {
-      const user = verifySessionToken(req.headers.authorization);
-      if (!user || user.role !== 'OWNER') {
-        logSecurityEvent('FORBIDDEN_SETUP_ATTEMPT', { ip: getClientIp(req) });
+      signedInOwner = verifySessionToken(req.headers.authorization);
+      if (!signedInOwner || signedInOwner.role !== 'OWNER') {
+        logSecurityEvent('FORBIDDEN_SETUP_ATTEMPT', { ip });
         return res.status(403).json({ ok: false, error: 'OWNER_REQUIRED' });
       }
+    } else if (!isLoopback) {
+      const providedClaim = String(p.setup_claim_code || '').trim().toUpperCase();
+      if (!providedClaim || providedClaim !== setupClaimToken) {
+        logSecurityEvent('SETUP_CLAIM_CODE_INVALID', { ip });
+        return res.status(403).json({ ok: false, error: 'SETUP_CLAIM_CODE_REQUIRED' });
+      }
     }
-    const p = req.body || {};
+
     const clinicNameEn = String(p.clinic_name_en || '').trim().slice(0, 120);
     const doctorNameEn = String(p.doctor_name_en || '').trim().slice(0, 120);
     if (!clinicNameEn || !doctorNameEn) {
@@ -978,35 +1261,233 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     if (!isValidLogoDataUrl(p.signature_data_url)) {
       return res.status(400).json({ ok: false, error: 'INVALID_SIGNATURE' });
     }
-    const existingCode = ensureInstallationCode(queryAll, queryOne, execSql, process.env.CLINIC_INSTALL_CODE || '');
-    ensureRxHeaderColumns(queryAll, execSql);
-    execSql(
-      `UPDATE clinic_config SET
-        clinic_name_en = ?, clinic_name_mr = ?, doctor_name_en = ?, doctor_name_mr = ?,
-        doctor_reg_no = ?, rx_header_extra = ?, rx_footer_note = ?,
-        phone = ?, address = ?, consult_fee = ?, avg_consult_mins = ?, logo_data_url = ?, signature_data_url = ?,
-        installation_code = ?, is_setup_complete = ?
-      WHERE id = 1`,
-      [
-        clinicNameEn,
-        String(p.clinic_name_mr || '').trim().slice(0, 120),
-        doctorNameEn,
-        String(p.doctor_name_mr || '').trim().slice(0, 120),
-        String(p.doctor_reg_no || '').trim().slice(0, 80),
-        String(p.rx_header_extra || '').trim().slice(0, 300),
-        String(p.rx_footer_note || '').trim().slice(0, 500),
-        String(p.phone || '').trim().slice(0, 30),
-        String(p.address || '').trim().slice(0, 250),
-        Math.max(0, Math.min(100000, Number(p.consult_fee) || 300)),
-        Math.max(1, Math.min(120, Number(p.avg_consult_mins) || 10)),
-        sanitizeLogoDataUrl(p.logo_data_url),
-        sanitizeLogoDataUrl(p.signature_data_url),
-        existingCode || generateInstallationCode(),
-        p.is_setup_complete ? 1 : 0,
-      ]
-    );
+
+    // Validate initial Owner PIN enrollment when no owner exists yet
+    let ownerName = '';
+    let ownerPin = '';
+    if (!hasOwner) {
+      ownerName = String(p.owner_name || doctorNameEn || 'Clinic Owner').trim().slice(0, 100);
+      const pinCheck = validateNewPin(p.owner_pin);
+      if (!pinCheck.ok) {
+        return res.status(400).json({ ok: false, error: pinCheck.error || 'PIN_TOO_WEAK' });
+      }
+      ownerPin = pinCheck.pin;
+    }
+
+    let createdOwner = null;
+    try {
+      adapter.runInTransaction(() => {
+        const existingCode = ensureInstallationCode(queryAll, queryOne, execSql, process.env.CLINIC_INSTALL_CODE || '');
+        ensureRxHeaderColumns(queryAll, execSql);
+        const installCode = existingCode || generateInstallationCode();
+
+        const cfgExists = queryOne('SELECT id FROM clinic_config WHERE id = 1');
+        if (!cfgExists) {
+          execSql(
+            `INSERT INTO clinic_config (
+               id, clinic_name_en, clinic_name_mr, doctor_name_en, doctor_name_mr,
+               doctor_reg_no, rx_header_extra, rx_footer_note, phone, address,
+               consult_fee, avg_consult_mins, logo_data_url, signature_data_url,
+               installation_code, is_setup_complete
+             ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              clinicNameEn,
+              String(p.clinic_name_mr || '').trim().slice(0, 120),
+              doctorNameEn,
+              String(p.doctor_name_mr || '').trim().slice(0, 120),
+              String(p.doctor_reg_no || '').trim().slice(0, 80),
+              String(p.rx_header_extra || '').trim().slice(0, 300),
+              String(p.rx_footer_note || '').trim().slice(0, 500),
+              String(p.phone || '').trim().slice(0, 30),
+              String(p.address || '').trim().slice(0, 250),
+              Math.max(0, Math.min(100000, Number(p.consult_fee) || 300)),
+              Math.max(1, Math.min(120, Number(p.avg_consult_mins) || 10)),
+              sanitizeLogoDataUrl(p.logo_data_url),
+              sanitizeLogoDataUrl(p.signature_data_url),
+              installCode,
+              1,
+            ]
+          );
+        } else {
+          execSql(
+            `UPDATE clinic_config SET
+              clinic_name_en = ?, clinic_name_mr = ?, doctor_name_en = ?, doctor_name_mr = ?,
+              doctor_reg_no = ?, rx_header_extra = ?, rx_footer_note = ?,
+              phone = ?, address = ?, consult_fee = ?, avg_consult_mins = ?,
+              logo_data_url = ?, signature_data_url = ?,
+              installation_code = ?, is_setup_complete = ?
+            WHERE id = 1`,
+            [
+              clinicNameEn,
+              String(p.clinic_name_mr || '').trim().slice(0, 120),
+              doctorNameEn,
+              String(p.doctor_name_mr || '').trim().slice(0, 120),
+              String(p.doctor_reg_no || '').trim().slice(0, 80),
+              String(p.rx_header_extra || '').trim().slice(0, 300),
+              String(p.rx_footer_note || '').trim().slice(0, 500),
+              String(p.phone || '').trim().slice(0, 30),
+              String(p.address || '').trim().slice(0, 250),
+              Math.max(0, Math.min(100000, Number(p.consult_fee) || 300)),
+              Math.max(1, Math.min(120, Number(p.avg_consult_mins) || 10)),
+              sanitizeLogoDataUrl(p.logo_data_url),
+              sanitizeLogoDataUrl(p.signature_data_url),
+              installCode,
+              p.is_setup_complete === 0 ? 0 : 1,
+            ]
+          );
+        }
+
+        if (!hasOwner && ownerPin) {
+          const hashed = hashPin(ownerPin);
+          execSql(
+            `INSERT INTO staff (name, role, pin, pin_algo, must_change_pin, updated_at)
+             VALUES (?, 'OWNER', ?, 'scrypt_v2', 0, ?)`,
+            [ownerName, hashed, new Date().toISOString()]
+          );
+          createdOwner = queryOne("SELECT id, name, role FROM staff WHERE role = 'OWNER' ORDER BY id DESC LIMIT 1");
+          recordSecurityAudit(execSql, 'INITIAL_OWNER_ENROLLED', {
+            actorStaffId: createdOwner?.id || null,
+            actorRole: 'OWNER',
+            clientIp: ip,
+            detail: { ownerName },
+          });
+        } else {
+          recordSecurityAudit(execSql, 'CLINIC_CONFIG_UPDATED', {
+            actorStaffId: signedInOwner?.id || null,
+            actorRole: signedInOwner?.role || 'OWNER',
+            clientIp: ip,
+          });
+        }
+      });
+    } catch (err) {
+      return handleRuleError(res, err);
+    }
+
     emitConfigUpdated();
-    return res.json(getConfig(true));
+    const fullCfg = getConfig(true);
+    if (createdOwner) {
+      const token = createStaffSession({ ...createdOwner, must_change_pin: false });
+      return res.json({
+        ...fullCfg,
+        user: { ...createdOwner, must_change_pin: false },
+        token,
+      });
+    }
+    return res.json(fullCfg);
+  });
+
+  // Device Pairing Endpoints (LAN RBAC)
+  app.post('/api/pairing/create', requireStaff(['OWNER']), sensitiveRateLimit, (req, res) => {
+    const label = String(req.body?.label || 'Clinic Workstation').trim().slice(0, 80);
+    const dt = String(req.body?.deviceType || 'PC').toUpperCase();
+    const deviceType = ['PC', 'TV', 'MOBILE'].includes(dt) ? dt : 'PC';
+    const rawCode = crypto.randomBytes(4).toString('hex').toUpperCase(); // 8 hex chars
+    const expiresAt = Date.now() + 10 * 60 * 1000;
+    execSql(
+      `INSERT INTO pairing_codes (code_hash, device_type, label, created_by, expires_at, redeemed_at)
+       VALUES (?, ?, ?, ?, ?, 0)`,
+      [sha256Hex(rawCode), deviceType, label, req.staffUser.id, expiresAt]
+    );
+    recordSecurityAudit(execSql, 'PAIRING_CODE_CREATED', {
+      actorStaffId: req.staffUser.id,
+      actorRole: req.staffUser.role,
+      clientIp: getClientIp(req),
+      detail: { label, deviceType },
+    });
+    return res.json({
+      ok: true,
+      code: rawCode,
+      label,
+      deviceType,
+      expiresAt,
+    });
+  });
+
+  app.post('/api/pairing/redeem', sensitiveRateLimit, (req, res) => {
+    const ip = getClientIp(req);
+    const code = String(req.body?.code || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const customLabel = String(req.body?.label || '').trim().slice(0, 80);
+    if (!code || code.length < 6) {
+      return res.status(400).json({ ok: false, error: 'INVALID_PAIRING_CODE' });
+    }
+    const codeHash = sha256Hex(code);
+    const now = Date.now();
+    const codeRow = queryOne(
+      'SELECT * FROM pairing_codes WHERE code_hash = ? AND redeemed_at = 0 AND expires_at >= ?',
+      [codeHash, now]
+    );
+    if (!codeRow) {
+      recordSecurityAudit(execSql, 'PAIRING_REDEEM_FAILED', { clientIp: ip });
+      return res.status(400).json({ ok: false, error: 'INVALID_OR_EXPIRED_PAIRING_CODE' });
+    }
+
+    const deviceId = crypto.randomUUID();
+    const deviceSecret = crypto.randomBytes(24).toString('hex');
+    const finalLabel = customLabel || codeRow.label || 'LAN Workstation';
+
+    adapter.runInTransaction(() => {
+      execSql('UPDATE pairing_codes SET redeemed_at = ? WHERE code_hash = ?', [now, codeHash]);
+      execSql(
+        `INSERT INTO paired_devices (id, label, device_type, secret_hash, pairing_code_used)
+         VALUES (?, ?, ?, ?, ?)`,
+        [deviceId, finalLabel, codeRow.device_type || 'PC', sha256Hex(deviceSecret), codeHash.slice(0, 12)]
+      );
+      recordSecurityAudit(execSql, 'DEVICE_PAIRED', {
+        clientIp: ip,
+        detail: { deviceId, label: finalLabel, deviceType: codeRow.device_type },
+      });
+    });
+
+    return res.json({
+      ok: true,
+      deviceId,
+      deviceSecret,
+      label: finalLabel,
+      deviceType: codeRow.device_type || 'PC',
+    });
+  });
+
+  app.get('/api/pairing/devices', requireStaff(['OWNER']), (_req, res) => {
+    const paired = queryAll(
+      'SELECT id, label, device_type, created_at, last_seen_at, revoked_at FROM paired_devices ORDER BY created_at DESC'
+    );
+    return res.json({
+      ok: true,
+      paired,
+      activeSummary: getDeviceSummary(),
+    });
+  });
+
+  app.delete('/api/pairing/devices/:id', requireStaff(['OWNER']), sensitiveRateLimit, (req, res) => {
+    const deviceId = String(req.params.id || '').trim();
+    if (!deviceId) return res.status(400).json({ ok: false, error: 'INVALID_ID' });
+    const now = Date.now();
+    adapter.runInTransaction(() => {
+      execSql('UPDATE paired_devices SET revoked_at = ? WHERE id = ?', [now, deviceId]);
+      execSql('UPDATE auth_sessions SET revoked_at = ? WHERE device_id = ? AND revoked_at = 0', [now, deviceId]);
+      recordSecurityAudit(execSql, 'DEVICE_REVOKED', {
+        actorStaffId: req.staffUser.id,
+        actorRole: req.staffUser.role,
+        clientIp: getClientIp(req),
+        detail: { deviceId },
+      });
+    });
+    for (const [ws, meta] of clientMeta.entries()) {
+      if (meta.deviceId === deviceId) {
+        try {
+          ws.close(4403, 'DEVICE_REVOKED');
+        } catch {
+          ws.terminate();
+        }
+      }
+    }
+    return res.json({ ok: true });
+  });
+
+  app.get('/api/security/audit', requireStaff(['OWNER']), (_req, res) => {
+    const events = queryAll('SELECT * FROM security_audit_log ORDER BY id DESC LIMIT 100');
+    const warnings = queryAll('SELECT * FROM migration_warnings ORDER BY id DESC LIMIT 50');
+    return res.json({ ok: true, events, warnings });
   });
 
   // Full queue for authenticated staff
@@ -1040,58 +1521,13 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
   });
 
   app.post('/api/queue/issue', requireStaff(['OWNER', 'RECEPTION', 'DOCTOR']), (req, res) => {
-    const payload = req.body || {};
-    const mobile = String(payload.mobile || '').trim();
-    const fullName = String(payload.full_name || '').trim().slice(0, 120);
-    const age = Math.max(0, Math.min(130, Math.round(Number(payload.age) || 0)));
-    const gender = ['Male', 'Female', 'Other'].includes(payload.gender) ? payload.gender : 'Male';
-    const allergies = String(payload.allergies || '').trim().slice(0, 250);
-    const complaint = String(payload.complaint || '').trim().slice(0, 250);
-
-    if (!/^[6-9]\d{9}$/.test(mobile)) {
-      return res.status(400).json({ ok: false, error: 'INVALID_MOBILE' });
+    try {
+      const { token, patient } = registerTokenTx(adapter, req.body || {});
+      const queueState = emitQueueUpdated();
+      return res.json({ token, patient, queueState });
+    } catch (err) {
+      return handleRuleError(res, err);
     }
-    if (!fullName) {
-      return res.status(400).json({ ok: false, error: 'NAME_REQUIRED' });
-    }
-
-    let patient = queryOne('SELECT * FROM patients WHERE mobile = ?', [mobile]);
-    if (patient) {
-      execSql('UPDATE patients SET full_name = ?, age = ?, gender = ?, allergies = ? WHERE id = ?', [
-        fullName,
-        age,
-        gender,
-        allergies,
-        patient.id,
-      ]);
-      patient = queryOne('SELECT * FROM patients WHERE id = ?', [patient.id]);
-    } else {
-      execSql('INSERT INTO patients (mobile, full_name, age, gender, allergies) VALUES (?, ?, ?, ?, ?)', [
-        mobile,
-        fullName,
-        age,
-        gender,
-        allergies,
-      ]);
-      patient = queryOne('SELECT * FROM patients WHERE mobile = ?', [mobile]);
-    }
-
-    const today = getTodayIsoDate();
-    const maxRow = queryOne('SELECT COALESCE(MAX(token_number), 0) AS max_tok FROM queue_tokens WHERE visit_date = ?', [today]);
-    const nextToken = (maxRow ? Number(maxRow.max_tok) : 0) + 1;
-
-    execSql(
-      `INSERT INTO queue_tokens (patient_id, token_number, visit_date, complaint, status) VALUES (?, ?, ?, ?, 'WAITING')`,
-      [patient.id, nextToken, today, complaint]
-    );
-    const createdQueue = queryOne(
-      `SELECT q.*, p.full_name, p.mobile, p.age, p.gender, p.allergies
-       FROM queue_tokens q JOIN patients p ON p.id = q.patient_id
-       WHERE q.visit_date = ? AND q.token_number = ?`,
-      [today, nextToken]
-    );
-    const queueState = emitQueueUpdated();
-    return res.json({ token: createdQueue, patient, queueState });
   });
 
   app.post('/api/queue/call-next', requireStaff(['OWNER', 'RECEPTION', 'DOCTOR']), (req, res) => {
@@ -1100,38 +1536,43 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     if (targetQueueId !== null && (!Number.isInteger(targetQueueId) || targetQueueId <= 0)) {
       return res.status(400).json({ ok: false, error: 'INVALID_ID' });
     }
-    const currentServing = queryOne("SELECT * FROM queue_tokens WHERE visit_date = ? AND status = 'SERVING'", [today]);
-    if (currentServing) {
-      execSql("UPDATE queue_tokens SET status = 'COMPLETED', completed_at = CURRENT_TIMESTAMP WHERE id = ?", [currentServing.id]);
-    }
-    const nextWaiting = targetQueueId
-      ? queryOne('SELECT * FROM queue_tokens WHERE id = ?', [targetQueueId])
-      : queryOne("SELECT * FROM queue_tokens WHERE visit_date = ? AND status = 'WAITING' ORDER BY token_number ASC LIMIT 1", [today]);
-    if (nextWaiting) {
-      execSql("UPDATE queue_tokens SET status = 'SERVING', called_at = CURRENT_TIMESTAMP WHERE id = ?", [nextWaiting.id]);
-    }
-    const queueState = emitQueueUpdated(nextWaiting ? { token_number: nextWaiting.token_number } : null);
+    const nextWaiting = adapter.runInTransaction(() => {
+      const currentServing = queryOne("SELECT * FROM queue_tokens WHERE visit_date = ? AND status = 'SERVING'", [today]);
+      if (currentServing) {
+        execSql("UPDATE queue_tokens SET status = 'COMPLETED', completed_at = CURRENT_TIMESTAMP WHERE id = ?", [
+          currentServing.id,
+        ]);
+      }
+      const next = targetQueueId
+        ? queryOne('SELECT * FROM queue_tokens WHERE id = ?', [targetQueueId])
+        : queryOne("SELECT * FROM queue_tokens WHERE visit_date = ? AND status = 'WAITING' ORDER BY token_number ASC LIMIT 1", [today]);
+      if (next) {
+        execSql("UPDATE queue_tokens SET status = 'SERVING', called_at = CURRENT_TIMESTAMP WHERE id = ?", [next.id]);
+      }
+      return next;
+    });
+    const queueState = emitQueueUpdated(nextWaiting ? { id: nextWaiting.id, token_number: nextWaiting.token_number } : null);
     return res.json(queueState);
   });
 
   app.post('/api/queue/skip', requireStaff(['OWNER', 'RECEPTION', 'DOCTOR']), (req, res) => {
     const queueId = Number(req.body?.queueId);
     if (!Number.isInteger(queueId) || queueId <= 0) return res.status(400).json({ ok: false, error: 'INVALID_ID' });
-    execSql("UPDATE queue_tokens SET status = 'SKIPPED' WHERE id = ?", [queueId]);
+    execSql("UPDATE queue_tokens SET status = 'SKIPPED' WHERE id = ? AND status != 'BILLED'", [queueId]);
     return res.json(emitQueueUpdated());
   });
 
   app.post('/api/queue/requeue', requireStaff(['OWNER', 'RECEPTION', 'DOCTOR']), (req, res) => {
     const queueId = Number(req.body?.queueId);
     if (!Number.isInteger(queueId) || queueId <= 0) return res.status(400).json({ ok: false, error: 'INVALID_ID' });
-    execSql("UPDATE queue_tokens SET status = 'WAITING' WHERE id = ?", [queueId]);
+    execSql("UPDATE queue_tokens SET status = 'WAITING' WHERE id = ? AND status != 'BILLED'", [queueId]);
     return res.json(emitQueueUpdated());
   });
 
   app.post('/api/queue/complete', requireStaff(['OWNER', 'RECEPTION', 'DOCTOR']), (req, res) => {
     const queueId = Number(req.body?.queueId);
     if (!Number.isInteger(queueId) || queueId <= 0) return res.status(400).json({ ok: false, error: 'INVALID_ID' });
-    execSql("UPDATE queue_tokens SET status = 'COMPLETED', completed_at = CURRENT_TIMESTAMP WHERE id = ?", [queueId]);
+    execSql("UPDATE queue_tokens SET status = 'COMPLETED', completed_at = CURRENT_TIMESTAMP WHERE id = ? AND status != 'BILLED'", [queueId]);
     return res.json(emitQueueUpdated());
   });
 
@@ -1139,13 +1580,15 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     const queueId = Number(req.body?.queueId);
     if (!Number.isInteger(queueId) || queueId <= 0) return res.status(400).json({ ok: false, error: 'INVALID_ID' });
     const today = getTodayIsoDate();
-    const active = queryAll("SELECT id FROM queue_tokens WHERE visit_date = ? AND status = 'SERVING'", [today]);
-    for (const row of active) {
-      if (row.id !== queueId) {
-        execSql("UPDATE queue_tokens SET status = 'WAITING' WHERE id = ?", [row.id]);
+    adapter.runInTransaction(() => {
+      const active = queryAll("SELECT id FROM queue_tokens WHERE visit_date = ? AND status = 'SERVING'", [today]);
+      for (const row of active) {
+        if (row.id !== queueId) {
+          execSql("UPDATE queue_tokens SET status = 'WAITING' WHERE id = ?", [row.id]);
+        }
       }
-    }
-    execSql("UPDATE queue_tokens SET status = 'SERVING', called_at = CURRENT_TIMESTAMP WHERE id = ?", [queueId]);
+      execSql("UPDATE queue_tokens SET status = 'SERVING', called_at = CURRENT_TIMESTAMP WHERE id = ? AND status != 'BILLED'", [queueId]);
+    });
     return res.json(emitQueueUpdated());
   });
 
@@ -1162,9 +1605,9 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     const target = state.nowServing || null;
     if (target) {
       broadcastWs('tv:announce', {
+        announceId: crypto.randomUUID(),
         id: target.id,
         token_number: target.token_number,
-        full_name: target.full_name,
         force: true,
       });
     }
@@ -1249,87 +1692,20 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
   });
 
   app.post('/api/consult/save', requireStaff(['OWNER', 'DOCTOR']), (req, res) => {
-    const payload = req.body || {};
-    const queueId = Number(payload.queue_id);
-    const patientId = Number(payload.patient_id);
-    if (!Number.isInteger(queueId) || queueId <= 0 || !Number.isInteger(patientId) || patientId <= 0) {
-      return res.status(400).json({ ok: false, error: 'INVALID_PAYLOAD' });
+    try {
+      const result = saveConsultationTx(adapter, req.body || {});
+      const queueState = emitQueueUpdated();
+      broadcastWs('stock:updated', result.medicines, true);
+      return res.json({
+        ok: true,
+        rxId: result.rxId,
+        prescription: result.prescription,
+        medicineCharges: result.medicineCharges,
+        queueState,
+      });
+    } catch (err) {
+      return handleRuleError(res, err);
     }
-    const patientExists = queryOne('SELECT id FROM patients WHERE id = ?', [patientId]);
-    const queueExists = queryOne('SELECT id FROM queue_tokens WHERE id = ?', [queueId]);
-    if (!patientExists || !queueExists) {
-      return res.status(404).json({ ok: false, error: 'RECORD_NOT_FOUND' });
-    }
-
-    const today = getTodayIsoDate();
-    const visitDate = isValidIsoDate(payload.visit_date) ? String(payload.visit_date).trim() : today;
-    const followupDays = Math.max(0, Math.min(365, Math.round(Number(payload.followup_days) || 0)));
-    let followupDate = '';
-    if (followupDays > 0) {
-      const dt = new Date(`${visitDate}T00:00:00`);
-      dt.setDate(dt.getDate() + followupDays);
-      const y = dt.getFullYear();
-      const m = String(dt.getMonth() + 1).padStart(2, '0');
-      const d = String(dt.getDate()).padStart(2, '0');
-      followupDate = `${y}-${m}-${d}`;
-    }
-
-    let medicineCharges = 0;
-    const rawMeds = Array.isArray(payload.medicines) ? payload.medicines.slice(0, 50) : [];
-    const rxMeds = rawMeds
-      .filter((item) => item && typeof item === 'object' && String(item.medicine_name || '').trim())
-      .map((item) => ({
-        medicine_name: String(item.medicine_name).trim().slice(0, 120),
-        dosage: String(item.dosage || '1-0-1').trim().slice(0, 40) || '1-0-1',
-        timing: String(item.timing || 'after_food').trim().slice(0, 40) || 'after_food',
-        duration_days: Math.max(1, Math.min(365, Math.round(Number(item.duration_days) || 1))),
-        qty: Math.max(1, Math.min(500, Math.round(Number(item.qty) || 1))),
-      }));
-
-    for (const item of rxMeds) {
-      const medRow = queryOne('SELECT * FROM medicines WHERE LOWER(name) = LOWER(?) LIMIT 1', [item.medicine_name]);
-      if (medRow) {
-        const newQty = Math.max(0, Number(medRow.stock_qty) - item.qty);
-        execSql('UPDATE medicines SET stock_qty = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [newQty, medRow.id]);
-        medicineCharges += Math.max(0, Number(medRow.mrp) || 0);
-      }
-    }
-    medicineCharges = Math.round(medicineCharges * 100) / 100;
-
-    const existingRx = queryOne('SELECT id FROM prescriptions WHERE queue_id = ?', [queueId]);
-    let rxId;
-    const bp = String(payload.bp || '').trim().slice(0, 30);
-    const pulse = String(payload.pulse || '').trim().slice(0, 30);
-    const temp = String(payload.temp || '').trim().slice(0, 30);
-    const weight = String(payload.weight || '').trim().slice(0, 30);
-    const spo2 = String(payload.spo2 || '').trim().slice(0, 30);
-    const diagnosis = String(payload.diagnosis || '').trim().slice(0, 300);
-    const advice = String(payload.advice || '').trim().slice(0, 600);
-    const rxNote = String(payload.rx_note || '').trim().slice(0, 600);
-
-    if (existingRx) {
-      execSql(
-        `UPDATE prescriptions SET visit_date = ?, bp = ?, pulse = ?, temp = ?, weight = ?, spo2 = ?, diagnosis = ?,
-         medicines_json = ?, advice = ?, rx_note = ?, followup_days = ?, followup_date = ?, medicine_charges = ?
-         WHERE id = ?`,
-        [visitDate, bp, pulse, temp, weight, spo2, diagnosis, JSON.stringify(rxMeds), advice, rxNote, followupDays, followupDate, medicineCharges, existingRx.id]
-      );
-      rxId = existingRx.id;
-    } else {
-      execSql(
-        `INSERT INTO prescriptions (queue_id, patient_id, visit_date, bp, pulse, temp, weight, spo2, diagnosis, medicines_json, advice, rx_note, followup_days, followup_date, medicine_charges)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [queueId, patientId, visitDate, bp, pulse, temp, weight, spo2, diagnosis, JSON.stringify(rxMeds), advice, rxNote, followupDays, followupDate, medicineCharges]
-      );
-      const inserted = queryOne('SELECT id FROM prescriptions WHERE queue_id = ? ORDER BY id DESC LIMIT 1', [queueId]);
-      rxId = inserted ? inserted.id : null;
-    }
-
-    execSql("UPDATE queue_tokens SET status = 'COMPLETED', completed_at = CURRENT_TIMESTAMP WHERE id = ?", [queueId]);
-    const prescription = queryOne('SELECT * FROM prescriptions WHERE id = ?', [rxId]);
-    const queueState = emitQueueUpdated();
-    broadcastWs('stock:updated', queryAll('SELECT * FROM medicines ORDER BY name ASC'), true);
-    return res.json({ ok: true, rxId, prescription, medicineCharges, queueState });
   });
 
   // Pharmacy Stock
@@ -1351,6 +1727,7 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     const stockQty = Math.max(0, Math.min(1000000, Math.round(Number(med.stock_qty) || 0)));
     const minStock = Math.max(0, Math.min(100000, Math.round(Number(med.min_stock) || 15)));
     const mrp = Math.max(0, Math.min(1000000, Number(med.mrp) || 0));
+    const unitsPerPack = Math.max(1, Math.min(1000, Math.round(Number(med.units_per_pack) || 1)));
     const supplier = String(med.supplier || '').trim().slice(0, 120);
 
     if (med.id) {
@@ -1359,13 +1736,13 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
         return res.status(400).json({ ok: false, error: 'INVALID_ID' });
       }
       execSql(
-        `UPDATE medicines SET name = ?, batch_no = ?, expiry_date = ?, stock_qty = ?, min_stock = ?, mrp = ?, supplier = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
-        [name, batchNo, expiryDate, stockQty, minStock, mrp, supplier, id]
+        `UPDATE medicines SET name = ?, batch_no = ?, expiry_date = ?, stock_qty = ?, min_stock = ?, mrp = ?, units_per_pack = ?, supplier = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+        [name, batchNo, expiryDate, stockQty, minStock, mrp, unitsPerPack, supplier, id]
       );
     } else {
       execSql(
-        `INSERT INTO medicines (name, batch_no, expiry_date, stock_qty, min_stock, mrp, supplier) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [name, batchNo, expiryDate, stockQty, minStock, mrp, supplier]
+        `INSERT INTO medicines (name, batch_no, expiry_date, stock_qty, min_stock, mrp, units_per_pack, supplier) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [name, batchNo, expiryDate, stockQty, minStock, mrp, unitsPerPack, supplier]
       );
     }
     const list = queryAll('SELECT * FROM medicines ORDER BY name ASC');
@@ -1390,11 +1767,11 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     const cfg = queryOne('SELECT consult_fee FROM clinic_config WHERE id = 1') || { consult_fee: 300 };
     const rows = queryAll(
       `SELECT q.id AS queue_id, q.token_number, q.visit_date, q.complaint, p.id AS patient_id, p.full_name, p.mobile,
-              rx.id AS prescription_id, rx.diagnosis, COALESCE(rx.medicine_charges, 0) AS medicine_charges
+              rx.id AS prescription_id, rx.diagnosis, rx.medicines_json, COALESCE(rx.medicine_charges, 0) AS medicine_charges
        FROM queue_tokens q
        JOIN patients p ON p.id = q.patient_id
        LEFT JOIN prescriptions rx ON rx.queue_id = q.id
-       LEFT JOIN bills b ON b.queue_id = q.id
+       LEFT JOIN bills b ON b.queue_id = q.id AND (b.voided_at IS NULL OR b.voided_at = '')
        WHERE q.visit_date = ? AND q.status = 'COMPLETED' AND b.id IS NULL
        ORDER BY q.token_number ASC`,
       [today]
@@ -1417,7 +1794,8 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     const bills = queryAll(
       `SELECT b.*, p.full_name, p.mobile
        FROM bills b JOIN patients p ON p.id = b.patient_id
-       WHERE b.bill_date = ? ORDER BY b.id DESC`,
+       WHERE b.bill_date = ? AND (b.voided_at IS NULL OR b.voided_at = '')
+       ORDER BY b.id DESC`,
       [targetDate]
     );
     let totalCollected = 0;
@@ -1441,38 +1819,31 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
   });
 
   app.post('/api/bills', requireStaff(['OWNER', 'RECEPTION', 'PHARMACY']), (req, res) => {
-    const payload = req.body || {};
-    const patientId = Number(payload.patient_id);
-    if (!Number.isInteger(patientId) || patientId <= 0) {
-      return res.status(400).json({ ok: false, error: 'INVALID_PATIENT' });
+    try {
+      const { bill } = createBillTx(adapter, req.body || {});
+      const queueState = emitQueueUpdated();
+      broadcastWs('billing:updated', bill, true);
+      return res.json({ bill, queueState });
+    } catch (err) {
+      return handleRuleError(res, err);
     }
-    const patientExists = queryOne('SELECT id FROM patients WHERE id = ?', [patientId]);
-    if (!patientExists) {
-      return res.status(404).json({ ok: false, error: 'INVALID_PATIENT' });
-    }
-    const today = getTodayIsoDate();
-    const consultFee = Math.max(0, Math.min(1000000, Number(payload.consult_fee) || 0));
-    const medicineCharges = Math.max(0, Math.min(1000000, Number(payload.medicine_charges) || 0));
-    const discount = Math.max(0, Math.min(1000000, Number(payload.discount) || 0));
-    const totalAmount = Math.max(0, Math.round((consultFee + medicineCharges - discount) * 100) / 100);
-    const paymentMode = payload.payment_mode === 'UPI / Card' ? 'UPI / Card' : 'Cash';
-    const queueId = payload.queue_id ? Number(payload.queue_id) : null;
-    const rxId = payload.prescription_id ? Number(payload.prescription_id) : null;
+  });
 
-    execSql(
-      `INSERT INTO bills (queue_id, prescription_id, patient_id, bill_date, consult_fee, medicine_charges, discount, total_amount, payment_mode)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [queueId, rxId, patientId, today, consultFee, medicineCharges, discount, totalAmount, paymentMode]
-    );
-    if (queueId) {
-      execSql("UPDATE queue_tokens SET status = 'BILLED' WHERE id = ?", [queueId]);
+  app.post('/api/bills/:id/void', requireStaff(['OWNER']), sensitiveRateLimit, (req, res) => {
+    try {
+      const bill = voidBillTx(adapter, req.params.id, req.body?.reason || '');
+      recordSecurityAudit(execSql, 'BILL_VOIDED', {
+        actorStaffId: req.staffUser.id,
+        actorRole: req.staffUser.role,
+        clientIp: getClientIp(req),
+        detail: { billId: bill.id, reason: bill.void_reason },
+      });
+      const queueState = emitQueueUpdated();
+      broadcastWs('billing:updated', bill, true);
+      return res.json({ ok: true, bill, queueState });
+    } catch (err) {
+      return handleRuleError(res, err);
     }
-    const latest = queryOne(
-      `SELECT b.*, p.full_name, p.mobile FROM bills b JOIN patients p ON p.id = b.patient_id ORDER BY b.id DESC LIMIT 1`
-    );
-    const queueState = emitQueueUpdated();
-    broadcastWs('billing:updated', latest, true);
-    return res.json({ bill: latest, queueState });
   });
 
   // Follow-ups & Daily summary
@@ -1506,7 +1877,10 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
       [targetDate]
     );
     const rxCount = queryOne('SELECT COUNT(*) AS cnt FROM prescriptions WHERE visit_date = ?', [targetDate]);
-    const bills = queryAll('SELECT total_amount, payment_mode FROM bills WHERE bill_date = ?', [targetDate]);
+    const bills = queryAll(
+      "SELECT total_amount, payment_mode FROM bills WHERE bill_date = ? AND (voided_at IS NULL OR voided_at = '')",
+      [targetDate]
+    );
     let totalRevenue = 0;
     let cashRevenue = 0;
     let upiRevenue = 0;
@@ -1520,9 +1894,9 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
       date: targetDate,
       patientsSeen: seen ? seen.cnt : 0,
       prescriptionsCount: rxCount ? rxCount.cnt : 0,
-      totalRevenue,
-      cashRevenue,
-      upiRevenue,
+      totalRevenue: Math.round(totalRevenue * 100) / 100,
+      cashRevenue: Math.round(cashRevenue * 100) / 100,
+      upiRevenue: Math.round(upiRevenue * 100) / 100,
     });
   });
 
@@ -1532,12 +1906,12 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     for (let i = 6; i >= 0; i -= 1) {
       const dt = new Date();
       dt.setDate(dt.getDate() - i);
-      const y = dt.getFullYear();
-      const m = String(dt.getMonth() + 1).padStart(2, '0');
-      const d = String(dt.getDate()).padStart(2, '0');
-      const iso = `${y}-${m}-${d}`;
+      const iso = getTodayIsoDate(dt);
       const row = queryOne('SELECT COUNT(*) AS cnt FROM queue_tokens WHERE visit_date = ?', [iso]);
-      const rev = queryOne('SELECT COALESCE(SUM(total_amount), 0) AS total FROM bills WHERE bill_date = ?', [iso]);
+      const rev = queryOne(
+        "SELECT COALESCE(SUM(total_amount), 0) AS total FROM bills WHERE bill_date = ? AND (voided_at IS NULL OR voided_at = '')",
+        [iso]
+      );
       dailyFootfall7d.push({
         date: iso,
         label: iso.slice(5),
@@ -1546,7 +1920,9 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
       });
     }
 
-    const allBills = queryAll('SELECT consult_fee, medicine_charges, total_amount, payment_mode FROM bills');
+    const allBills = queryAll(
+      "SELECT consult_fee, medicine_charges, total_amount, payment_mode FROM bills WHERE voided_at IS NULL OR voided_at = ''"
+    );
     let consultTotal = 0;
     let medTotal = 0;
     let cashTotal = 0;
@@ -1589,6 +1965,7 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     const bills = queryAll(
       `SELECT id, bill_date, consult_fee, medicine_charges, discount, total_amount, payment_mode
        FROM bills
+       WHERE voided_at IS NULL OR voided_at = ''
        ORDER BY bill_date DESC, id DESC`
     );
     res.json(bills);
@@ -1684,6 +2061,7 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
         `SELECT b.*, p.full_name, p.mobile
          FROM bills b
          JOIN patients p ON p.id = b.patient_id
+         WHERE b.voided_at IS NULL OR b.voided_at = ''
          ORDER BY b.bill_date DESC, b.id DESC`
       );
       const q = rawQuery.startsWith('#') ? normalizedIdQuery || rawQuery : rawQuery;
@@ -1756,14 +2134,14 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
   });
 
   app.get('/api/staff', requireStaff(['OWNER']), (_req, res) => {
-    res.json(queryAll('SELECT id, name, role, created_at FROM staff ORDER BY id ASC'));
+    res.json(queryAll('SELECT id, name, role, must_change_pin, created_at FROM staff ORDER BY id ASC'));
   });
 
   app.post('/api/staff', requireStaff(['OWNER']), sensitiveRateLimit, (req, res) => {
     const s = req.body || {};
     const name = String(s.name || '').trim().slice(0, 100);
     const role = ['OWNER', 'DOCTOR', 'RECEPTION', 'PHARMACY'].includes(s.role) ? s.role : 'RECEPTION';
-    const pin = String(s.pin || '').trim();
+    const rawPin = String(s.pin || '').trim();
     const staffId = s.id ? Number(s.id) : null;
 
     if (!name) {
@@ -1772,33 +2150,42 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     if (staffId !== null && (!Number.isInteger(staffId) || staffId <= 0)) {
       return res.status(400).json({ ok: false, error: 'INVALID_ID' });
     }
-    if (!staffId && !/^\d{4,6}$/.test(pin)) {
-      return res.status(400).json({ ok: false, error: 'INVALID_STAFF_INPUT' });
-    }
-    if (staffId && pin && !/^\d{4,6}$/.test(pin)) {
-      return res.status(400).json({ ok: false, error: 'INVALID_STAFF_INPUT' });
-    }
-
-    if (pin) {
+    if (!staffId || rawPin) {
+      const check = validateNewPin(rawPin);
+      if (!check.ok) {
+        return res.status(400).json({ ok: false, error: check.error || 'PIN_TOO_WEAK' });
+      }
       const others = staffId
         ? queryAll('SELECT id, pin FROM staff WHERE id != ?', [staffId])
         : queryAll('SELECT id, pin FROM staff');
-      if (others.some((row) => verifyPin(pin, row.pin))) {
+      if (others.some((row) => verifyPin(check.pin, row.pin))) {
         return res.status(409).json({ ok: false, error: 'DUPLICATE_PIN' });
       }
     }
 
+    const nowIso = new Date().toISOString();
     if (staffId) {
-      if (pin) {
-        execSql('UPDATE staff SET name = ?, role = ?, pin = ? WHERE id = ?', [name, role, hashPin(pin), staffId]);
+      if (rawPin) {
+        execSql(
+          "UPDATE staff SET name = ?, role = ?, pin = ?, pin_algo = 'scrypt_v2', must_change_pin = 0, updated_at = ? WHERE id = ?",
+          [name, role, hashPin(rawPin), nowIso, staffId]
+        );
       } else {
-        execSql('UPDATE staff SET name = ?, role = ? WHERE id = ?', [name, role, staffId]);
+        execSql('UPDATE staff SET name = ?, role = ?, updated_at = ? WHERE id = ?', [name, role, nowIso, staffId]);
       }
     } else {
-      execSql('INSERT INTO staff (name, role, pin) VALUES (?, ?, ?)', [name, role, hashPin(pin)]);
+      execSql(
+        "INSERT INTO staff (name, role, pin, pin_algo, must_change_pin, updated_at) VALUES (?, ?, ?, 'scrypt_v2', 0, ?)",
+        [name, role, hashPin(rawPin), nowIso]
+      );
     }
-    logSecurityEvent('STAFF_UPDATED', { ip: getClientIp(req), targetId: staffId || 'new', role });
-    return res.json(queryAll('SELECT id, name, role, created_at FROM staff ORDER BY id ASC'));
+    recordSecurityAudit(execSql, 'STAFF_UPDATED', {
+      actorStaffId: req.staffUser.id,
+      actorRole: req.staffUser.role,
+      clientIp: getClientIp(req),
+      detail: { targetId: staffId || 'new', role },
+    });
+    return res.json(queryAll('SELECT id, name, role, must_change_pin, created_at FROM staff ORDER BY id ASC'));
   });
 
   app.delete('/api/staff/:id', requireStaff(['OWNER']), sensitiveRateLimit, (req, res) => {
@@ -1812,8 +2199,14 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
       if (owners && owners.cnt <= 1) return res.json({ ok: false, error: 'LAST_OWNER' });
     }
     execSql('DELETE FROM staff WHERE id = ?', [id]);
-    logSecurityEvent('STAFF_DELETED', { ip: getClientIp(req), targetId: id });
-    return res.json({ ok: true, staff: queryAll('SELECT id, name, role, created_at FROM staff ORDER BY id ASC') });
+    execSql('UPDATE auth_sessions SET revoked_at = ? WHERE staff_id = ? AND revoked_at = 0', [Date.now(), id]);
+    recordSecurityAudit(execSql, 'STAFF_DELETED', {
+      actorStaffId: req.staffUser.id,
+      actorRole: req.staffUser.role,
+      clientIp: getClientIp(req),
+      detail: { targetId: id },
+    });
+    return res.json({ ok: true, staff: queryAll('SELECT id, name, role, must_change_pin, created_at FROM staff ORDER BY id ASC') });
   });
 
   app.get('/api/export/:type', requireStaff(['OWNER']), (req, res) => {
@@ -1839,59 +2232,97 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
         rows.map((r) => [r.id, r.visit_date, r.full_name, r.mobile, r.diagnosis, r.bp, r.temp, r.medicines_json, r.advice, r.followup_days])
       );
     } else if (type === 'stock') {
-      const rows = queryAll('SELECT id, name, batch_no, expiry_date, stock_qty, min_stock, mrp, supplier FROM medicines ORDER BY name ASC');
+      const rows = queryAll('SELECT id, name, batch_no, expiry_date, stock_qty, min_stock, mrp, units_per_pack, supplier FROM medicines ORDER BY name ASC');
       csv = buildCsvWithBom(
-        ['ID', 'Medicine Name', 'Batch No', 'Expiry Date', 'Stock Qty', 'Min Stock', 'MRP (INR)', 'Supplier'],
-        rows.map((r) => [r.id, r.name, r.batch_no, r.expiry_date, r.stock_qty, r.min_stock, r.mrp, r.supplier])
+        ['ID', 'Medicine Name', 'Batch No', 'Expiry Date', 'Stock Qty', 'Min Stock', 'MRP (INR)', 'Units/Pack', 'Supplier'],
+        rows.map((r) => [r.id, r.name, r.batch_no, r.expiry_date, r.stock_qty, r.min_stock, r.mrp, r.units_per_pack || 1, r.supplier])
       );
     } else {
       const rows = queryAll(
-        `SELECT b.id, b.bill_date, p.full_name, p.mobile, b.consult_fee, b.medicine_charges, b.discount, b.total_amount, b.payment_mode
+        `SELECT b.id, b.bill_date, p.full_name, p.mobile, b.consult_fee, b.medicine_charges, b.discount, b.total_amount, b.payment_mode, b.voided_at, b.void_reason
          FROM bills b JOIN patients p ON p.id = b.patient_id ORDER BY b.id DESC`
       );
       csv = buildCsvWithBom(
-        ['Bill ID', 'Date', 'Patient Name', 'Mobile', 'Consult Fee', 'Medicine Charges', 'Discount', 'Total Amount', 'Payment Mode'],
-        rows.map((r) => [r.id, r.bill_date, r.full_name, r.mobile, r.consult_fee, r.medicine_charges, r.discount, r.total_amount, r.payment_mode])
+        ['Bill ID', 'Date', 'Patient Name', 'Mobile', 'Consult Fee', 'Medicine Charges', 'Discount', 'Total Amount', 'Payment Mode', 'Voided At', 'Void Reason'],
+        rows.map((r) => [r.id, r.bill_date, r.full_name, r.mobile, r.consult_fee, r.medicine_charges, r.discount, r.total_amount, r.payment_mode, r.voided_at || '', r.void_reason || ''])
       );
     }
     return res.json({ ok: true, filePath: `clinic-${type}-${stamp}.csv`, csv });
   });
 
-  app.get('/api/backup', requireStaff(['OWNER']), (_req, res) => {
-    const bytes = exportDbBytes();
+  function buildBackupPayload(req, passphrase = '') {
+    const bytes = typeof exportEncryptedBackupBytes === 'function'
+      ? exportEncryptedBackupBytes(passphrase)
+      : exportDbBytes();
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-    res.json({
-      ok: true,
-      filename: `clinic-backup-${stamp}.db`,
-      base64: Buffer.from(bytes).toString('base64'),
+    const isEncrypted = typeof exportEncryptedBackupBytes === 'function';
+    recordSecurityAudit(execSql, 'BACKUP_EXPORTED', {
+      actorStaffId: req.staffUser.id,
+      actorRole: req.staffUser.role,
+      clientIp: getClientIp(req),
+      detail: { encrypted: isEncrypted, withPassphrase: Boolean(passphrase) },
     });
+    return {
+      ok: true,
+      encrypted: isEncrypted,
+      filename: `clinic-backup-${stamp}.${isEncrypted ? 'clinicbak' : 'db'}`,
+      base64: Buffer.from(bytes).toString('base64'),
+    };
+  }
+
+  app.get('/api/backup', requireStaff(['OWNER']), (req, res) => {
+    res.json(buildBackupPayload(req, ''));
+  });
+
+  app.post('/api/backup', requireStaff(['OWNER']), (req, res) => {
+    const passphrase = String(req.body?.passphrase || '').trim();
+    res.json(buildBackupPayload(req, passphrase));
   });
 
   app.post('/api/restore', requireStaff(['OWNER']), sensitiveRateLimit, (req, res) => {
+    const ip = getClientIp(req);
     try {
       const b64 = String(req.body?.base64 || '');
+      const passphrase = String(req.body?.passphrase || '').trim();
       if (!b64) return res.status(400).json({ ok: false, error: 'NO_DATA' });
       const buf = Buffer.from(b64, 'base64');
       if (buf.length > MAX_RESTORE_BYTES) {
-        logSecurityEvent('RESTORE_REJECTED_SIZE', { ip: getClientIp(req), bytes: buf.length });
+        logSecurityEvent('RESTORE_REJECTED_SIZE', { ip, bytes: buf.length });
         return res.status(413).json({ ok: false, error: 'FILE_TOO_LARGE' });
       }
-      if (buf.length < 16 || buf.subarray(0, 15).toString('utf8') !== 'SQLite format 3') {
-        logSecurityEvent('RESTORE_REJECTED_FORMAT', { ip: getClientIp(req) });
-        return res.status(400).json({ ok: false, error: 'INVALID_DB' });
+      if (typeof restoreFromBuffer === 'function') {
+        restoreFromBuffer(buf, passphrase);
+      } else {
+        replaceDbBytes(buf);
+        runClinicMigrations(dbAdapter);
       }
-      replaceDbBytes(buf);
+      // Revoke pre-restore sessions on restored DB so stale tokens can't persist
+      execSql('UPDATE auth_sessions SET revoked_at = ? WHERE revoked_at = 0', [Date.now()]);
       migrateStaffPins(queryAll, execSql);
       ensureInstallationCode(queryAll, queryOne, execSql, process.env.CLINIC_INSTALL_CODE || '');
       ensureRxHeaderColumns(queryAll, execSql);
       ensureRxTemplatesTable();
       emitQueueUpdated();
       emitConfigUpdated();
-      logSecurityEvent('DB_RESTORED', { ip: getClientIp(req) });
+      recordSecurityAudit(execSql, 'DB_RESTORED', {
+        actorStaffId: req.staffUser.id,
+        actorRole: req.staffUser.role,
+        clientIp: ip,
+      });
       return res.json({ ok: true });
-    } catch {
-      logSecurityEvent('RESTORE_FAILED', { ip: getClientIp(req) });
-      return res.status(400).json({ ok: false, error: 'INVALID_DB' });
+    } catch (err) {
+      const code = String(err?.message || 'INVALID_DB');
+      logSecurityEvent('RESTORE_FAILED', { ip, code });
+      const mapped = [
+        'BACKUP_PASSPHRASE_REQUIRED',
+        'INVALID_BACKUP_PASSPHRASE',
+        'BACKUP_CHECKSUM_MISMATCH',
+        'INVALID_BACKUP_FORMAT',
+        'INVALID_DB',
+      ].includes(code)
+        ? code
+        : 'INVALID_DB';
+      return res.status(400).json({ ok: false, error: mapped });
     }
   });
 
@@ -1911,6 +2342,7 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     emitQueueUpdated,
     emitConfigUpdated,
     broadcastWs,
+    getSetupClaimToken: () => setupClaimToken,
   };
 }
 
@@ -1918,6 +2350,7 @@ module.exports = {
   applyOwnerPinReset,
   attachClinicSyncServer,
   buildCsvWithBom,
+  buildCspHeader,
   ensureInstallationCode,
   ensureRxHeaderColumns,
   escapeCsvCell,
@@ -1926,6 +2359,8 @@ module.exports = {
   getTodayIsoDate,
   hasRequiredSqliteTables,
   hashPin,
+  isAllowedOrigin,
+  isLoopbackIp,
   isValidInstallationCode,
   isValidIsoDate,
   isValidLogoDataUrl,
@@ -1933,6 +2368,7 @@ module.exports = {
   migrateStaffPins,
   normalizeInstallationCode,
   sanitizeLogoDataUrl,
+  sanitizePublicConfig,
   sanitizeQueueForPublic,
   securityHeadersMiddleware,
   verifyPin,

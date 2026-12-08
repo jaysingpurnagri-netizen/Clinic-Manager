@@ -15,11 +15,13 @@ import {
   filterGlobalSearchResults,
   flattenGlobalSearchItems,
   formatInstallationCode,
+  formatTvAnnouncementText,
   generateInstallationCode,
   getGlobalSearchPermissions,
   getNextSearchHighlightIndex,
   getNextTokenNumber,
   getPatientQueuePosition,
+  getUnitMrp,
   isValidInstallationCode,
   isValidIsoDate,
   isValidLogoDataUrl,
@@ -33,6 +35,7 @@ import {
   searchPharmacyInventoryForRx,
   suggestDefaultRegimen,
   validateIndianMobile,
+  validateNewStaffPin,
   validateStaffPin,
   formatPrescriptionWhatsAppText,
 } from './clinicLogic';
@@ -568,6 +571,45 @@ test('extractMedicineStrength, suggestDefaultRegimen, and searchPharmacyInventor
     referenceDate: '2026-12-03',
   });
   assert.equal(orsMatches[0].stockStatus, 'expired');
+});
+
+test('validateNewStaffPin enforces 6-8 non-trivial digits', () => {
+  assert.deepEqual(validateNewStaffPin('1234'), { ok: false, error: 'PIN_TOO_WEAK' });
+  assert.deepEqual(validateNewStaffPin('12345'), { ok: false, error: 'PIN_TOO_WEAK' });
+  assert.deepEqual(validateNewStaffPin('123456789'), { ok: false, error: 'PIN_TOO_WEAK' });
+  assert.deepEqual(validateNewStaffPin('123456'), { ok: false, error: 'PIN_TOO_TRIVIAL' });
+  assert.deepEqual(validateNewStaffPin('654321'), { ok: false, error: 'PIN_TOO_TRIVIAL' });
+  assert.deepEqual(validateNewStaffPin('777777'), { ok: false, error: 'PIN_TOO_TRIVIAL' });
+  assert.deepEqual(validateNewStaffPin('592841'), { ok: true, pin: '592841' });
+  assert.deepEqual(validateNewStaffPin('84729135'), { ok: true, pin: '84729135' });
+});
+
+test('getUnitMrp and calculateConsultationMedicineCharges handle pack sizes, quantities, and external dispensing', () => {
+  assert.equal(getUnitMrp({ mrp: 150, units_per_pack: 10 }), 15);
+  assert.equal(getUnitMrp({ mrp: 32, units_per_pack: 0 }), 32);
+
+  const charges = calculateConsultationMedicineCharges(
+    [
+      { medicine_name: 'Paracetamol 650mg', qty: 6, dispense_from_clinic: true },
+      { medicine_name: 'Amoxicillin 625mg', qty: 4, dispense_from_clinic: false },
+      { medicine_name: 'Pantoprazole 40mg', qty: 5 },
+    ],
+    [
+      { name: 'Paracetamol 650mg', mrp: 30, units_per_pack: 10 },
+      { name: 'Amoxicillin 625mg', mrp: 200, units_per_pack: 10 },
+      { name: 'Pantoprazole 40mg', mrp: 85, units_per_pack: 1 },
+    ]
+  );
+  // 6 * (30/10) + 0 (dispense_from_clinic: false) + 5 * 85 = 18 + 425 = 443
+  assert.equal(charges, 443);
+});
+
+test('formatTvAnnouncementText outputs token-only announcements in English and Marathi', () => {
+  const enMsg = formatTvAnnouncementText(14, 'en');
+  assert.equal(enMsg, 'Token number 14, please proceed to the doctor cabin.');
+  const mrMsg = formatTvAnnouncementText(14, 'mr');
+  assert.ok(mrMsg.includes('14'));
+  assert.ok(mrMsg.includes('टोकन क्रमांक'));
 });
 
 

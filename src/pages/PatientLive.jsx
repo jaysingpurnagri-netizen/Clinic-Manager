@@ -1,5 +1,5 @@
-import React, { useEffect } from 'react';
-import { Clock, Languages, Stethoscope, Users, CheckCircle2, AlertTriangle } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Clock, Languages, Stethoscope, Users, CheckCircle2, AlertTriangle, Wifi, WifiOff } from 'lucide-react';
 import { translations } from '../i18n/translations';
 import { getPatientQueuePosition } from '../utils/clinicLogic';
 import { MobileInstallOptionsCard } from '../components/PWAInstallButton';
@@ -8,15 +8,22 @@ export default function PatientLive({
   lang,
   onToggleLang,
   config,
+  api,
   queueState,
   tokenNumber,
   onRefreshQueue,
 }) {
   const t = translations[lang] || translations.en;
+  const [connStatus, setConnStatus] = useState(() => api?.getConnectionStatus?.() || 'connected');
   const clinicTitle =
     lang === 'mr' ? config?.clinic_name_mr || config?.clinic_name_en : config?.clinic_name_en;
   const doctorTitle =
     lang === 'mr' ? config?.doctor_name_mr || config?.doctor_name_en : config?.doctor_name_en;
+
+  useEffect(() => {
+    if (!api?.onConnectionStatus) return undefined;
+    return api.onConnectionStatus((status) => setConnStatus(status));
+  }, [api]);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -112,7 +119,22 @@ export default function PatientLive({
 
         <MobileInstallOptionsCard lang={lang} />
 
-        <p className="text-center text-xs text-slate-400">{t.patientLiveAutoRefresh}</p>
+        <div className="flex items-center justify-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+          {connStatus === 'connected' ? (
+            <Wifi className="w-3.5 h-3.5 text-emerald-500" />
+          ) : (
+            <WifiOff className="w-3.5 h-3.5 text-amber-500" />
+          )}
+          <span>
+            {connStatus === 'connected'
+              ? t.statusConnected
+              : connStatus === 'reconnecting'
+              ? t.statusReconnecting
+              : t.statusOffline}
+          </span>
+          <span>·</span>
+          <span>{t.patientLiveAutoRefresh}</span>
+        </div>
       </div>
     </div>
   );

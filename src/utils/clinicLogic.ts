@@ -13,16 +13,20 @@ export interface MedicineItem {
   stock_qty: number;
   min_stock?: number;
   mrp: number;
+  units_per_pack?: number;
   supplier?: string;
 }
 
 export interface PrescriptionLine {
+  medicine_id?: number | null;
   medicine_name: string;
   dosage: string;
   timing: 'after_food' | 'before_food' | 'with_food' | 'at_night' | string;
   duration_days: number;
   qty?: number;
+  dispense_from_clinic?: boolean;
   unit_price?: number;
+  line_total?: number;
 }
 
 export type StockAlertStatus = 'expired' | 'expiring_soon' | 'low_stock' | 'ok';
@@ -837,22 +841,84 @@ export function mergeTemplateMedicines(
   return result;
 }
 
+const KNOWN_TRIVIAL_PINS = new Set([
+  '1234',
+  '2222',
+  '3333',
+  '4444',
+  '0000',
+  '1111',
+  '123456',
+  '000000',
+  '111111',
+  '654321',
+]);
+
+export function isTrivialStaffPin(pin: string): boolean {
+  const clean = String(pin || '').trim();
+  if (!clean) return true;
+  if (KNOWN_TRIVIAL_PINS.has(clean)) return true;
+  if (/^(\d)\1+$/.test(clean)) return true;
+  let asc = true;
+  let desc = true;
+  for (let i = 1; i < clean.length; i += 1) {
+    const prev = Number(clean[i - 1]);
+    const curr = Number(clean[i]);
+    if (curr !== (prev + 1) % 10) asc = false;
+    if (curr !== (prev + 9) % 10) desc = false;
+  }
+  return asc || desc;
+}
+
 export function validateStaffPin(pin: string): boolean {
-  return /^\d{4,6}$/.test(String(pin || '').trim());
+  return /^\d{4,8}$/.test(String(pin || '').trim());
+}
+
+export function validateNewStaffPin(pin: string): {
+  ok: boolean;
+  error?: 'PIN_TOO_WEAK' | 'PIN_TOO_TRIVIAL';
+  pin?: string;
+} {
+  const clean = String(pin || '').trim();
+  if (!/^\d{6,8}$/.test(clean)) {
+    return { ok: false, error: 'PIN_TOO_WEAK' };
+  }
+  if (isTrivialStaffPin(clean)) {
+    return { ok: false, error: 'PIN_TOO_TRIVIAL' };
+  }
+  return { ok: true, pin: clean };
+}
+
+export function getUnitMrp(item: { mrp?: number; units_per_pack?: number } | null | undefined): number {
+  const mrp = Math.max(0, Number(item?.mrp) || 0);
+  const unitsPerPack = Math.max(1, Math.round(Number(item?.units_per_pack) || 1));
+  return Math.round((mrp / unitsPerPack) * 100) / 100;
+}
+
+export function formatTvAnnouncementText(tokenNumber: number | string, lang: 'en' | 'mr' = 'en'): string {
+  const tok = String(tokenNumber || '').trim();
+  if (lang === 'mr') {
+    return `टोकन क्रमांक ${tok}, कृपया डॉक्टरांच्या केबिनमध्ये यावे.`;
+  }
+  return `Token number ${tok}, please proceed to the doctor cabin.`;
 }
 
 export function calculateConsultationMedicineCharges(
-  prescribed: Array<{ medicine_name?: string }>,
-  inventory: Array<{ name?: string; mrp?: number }>
+  prescribed: Array<{ medicine_name?: string; qty?: number; dispense_from_clinic?: boolean }>,
+  inventory: Array<{ name?: string; mrp?: number; units_per_pack?: number }>
 ): number {
   if (!Array.isArray(prescribed) || !Array.isArray(inventory)) return 0;
   let total = 0;
   for (const med of prescribed) {
+    if (med?.dispense_from_clinic === false) continue;
     const medName = String(med?.medicine_name || '').trim().toLowerCase();
     if (!medName) continue;
     const inv = inventory.find((item) => String(item?.name || '').trim().toLowerCase() === medName);
     if (inv) {
-      total += Math.max(0, Number(inv.mrp) || 0);
+      const unitsPerPack = Math.max(1, Math.round(Number(inv.units_per_pack) || 1));
+      const unitMrp = Math.max(0, Number(inv.mrp) || 0) / unitsPerPack;
+      const qty = Math.max(1, Math.round(Number(med?.qty) || 1));
+      total += unitMrp * qty;
     }
   }
   return Math.round(total * 100) / 100;

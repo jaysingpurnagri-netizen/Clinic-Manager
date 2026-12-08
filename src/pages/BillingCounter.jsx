@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { Receipt, IndianRupee, Banknote, Smartphone, Printer, X, CheckCircle2 } from 'lucide-react';
+import { Receipt, IndianRupee, Banknote, Smartphone, Printer, X, CheckCircle2, Ban } from 'lucide-react';
 import { translations } from '../i18n/translations';
-import { calculateBillTotal, formatCurrencyINR } from '../utils/clinicLogic';
+import { calculateBillTotal, formatCurrencyINR, parseMedicinesJson } from '../utils/clinicLogic';
 
-export default function BillingCounter({ lang, config, api, onQueueChange, showToast }) {
+export default function BillingCounter({ lang, config, api, currentUser, onQueueChange, showToast }) {
   const t = translations[lang] || translations.en;
 
   const [pendingBills, setPendingBills] = useState([]);
@@ -17,6 +17,9 @@ export default function BillingCounter({ lang, config, api, onQueueChange, showT
   const [discount, setDiscount] = useState(0);
   const [paymentMode, setPaymentMode] = useState('Cash');
   const [receiptModal, setReceiptModal] = useState(null);
+  const [voidTarget, setVoidTarget] = useState(null);
+  const [voidReason, setVoidReason] = useState('');
+  const [voiding, setVoiding] = useState(false);
 
   const loadData = async () => {
     const [pending, settled] = await Promise.all([
@@ -60,6 +63,12 @@ export default function BillingCounter({ lang, config, api, onQueueChange, showT
   const handleCollect = async (e) => {
     e.preventDefault();
     if (!selectedPending) return;
+    const subtotal = Math.max(0, Number(consultFee) || 0) + Math.max(0, Number(medicineCharges) || 0);
+    const rawDisc = Number(discount) || 0;
+    if (rawDisc < 0 || rawDisc > subtotal) {
+      showToast(t.invalidDiscountError, 'error');
+      return;
+    }
     const res = await api.createBill({
       queue_id: selectedPending.queue_id,
       prescription_id: selectedPending.prescription_id,
@@ -70,7 +79,14 @@ export default function BillingCounter({ lang, config, api, onQueueChange, showT
       payment_mode: paymentMode,
     });
     if (!res || res.error || res.ok === false || !res.bill) {
-      showToast(t.genericSaveError, 'error');
+      if (res?.error === 'DUPLICATE_BILL') {
+        showToast(t.duplicateBillError, 'error');
+        await loadData();
+      } else if (res?.error === 'INVALID_DISCOUNT') {
+        showToast(t.invalidDiscountError, 'error');
+      } else {
+        showToast(t.genericSaveError, 'error');
+      }
       return;
     }
     if (res.queueState && !res.queueState.error) {
@@ -80,6 +96,28 @@ export default function BillingCounter({ lang, config, api, onQueueChange, showT
     setReceiptModal(res.bill);
     setSelectedPending(null);
     await loadData();
+  };
+
+  const handleConfirmVoid = async (e) => {
+    e.preventDefault();
+    if (!voidTarget || !voidReason.trim()) return;
+    setVoiding(true);
+    try {
+      const res = await api.voidBill?.(voidTarget.id, voidReason.trim());
+      if (res?.ok) {
+        if (res.queueState && !res.queueState.error) {
+          onQueueChange(res.queueState);
+        }
+        showToast(t.billVoidedToast, 'info');
+        setVoidTarget(null);
+        setVoidReason('');
+        await loadData();
+      } else {
+        showToast(t.genericSaveError, 'error');
+      }
+    } finally {
+      setVoiding(false);
+    }
   };
 
   const clinicTitle =
@@ -316,8 +354,15 @@ export default function BillingCounter({ lang, config, api, onQueueChange, showT
                 </tr>
               ) : (
                 settledData.bills.map((b) => (
-                  <tr key={b.id}>
-                    <td className="py-2.5 pr-3 font-mono tabular-nums">#{b.id}</td>
+                  <tr key={b.id} className={b.voided_at ? 'opacity-60' : ''}>
+                    <td className="py-2.5 pr-3 font-mono tabular-nums">
+                      #{b.id}
+                      {b.voided_at && (
+                        <span className="ml-1.5 inline-block px-1.5 py-0.5 text-[10px] font-bold rounded bg-red-100 dark:bg-red-950/60 text-red-700 dark:text-red-300">
+                          {t.voidedBadge}
+                        </span>
+                      )}
+                    </td>
                     <td className="py-2.5 px-3 font-medium">{b.full_name}</td>
                     <td className="py-2.5 px-3">{b.payment_mode}</td>
                     <td className="py-2.5 px-3 text-right font-mono tabular-nums">
@@ -329,7 +374,7 @@ export default function BillingCounter({ lang, config, api, onQueueChange, showT
                     <td className="py-2.5 px-3 text-right font-mono font-bold tabular-nums">
                       {formatCurrencyINR(b.total_amount)}
                     </td>
-                    <td className="py-2.5 pl-3 text-right">
+                    <td className="py-2.5 pl-3 text-right space-x-2 whitespace-nowrap">
                       <button
                         type="button"
                         onClick={() => setReceiptModal(b)}
@@ -338,6 +383,19 @@ export default function BillingCounter({ lang, config, api, onQueueChange, showT
                         <Printer className="w-3.5 h-3.5" />
                         <span>{t.print}</span>
                       </button>
+                      {!b.voided_at && currentUser?.role === 'OWNER' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setVoidTarget(b);
+                            setVoidReason('');
+                          }}
+                          className="inline-flex items-center gap-1 text-xs font-medium text-red-600 dark:text-red-400 hover:underline"
+                        >
+                          <Ban className="w-3.5 h-3.5" />
+                          <span>{t.voidBillBtn}</span>
+                        </button>
+                      )}
                     </td>
                   </tr>
                 ))
@@ -346,6 +404,59 @@ export default function BillingCounter({ lang, config, api, onQueueChange, showT
           </table>
         </div>
       </div>
+
+      {/* Inline Owner Void Bill Confirmation Modal */}
+      {voidTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleConfirmVoid}
+            className="max-w-md w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4 shadow-xl"
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+              <h3 className="font-bold text-base text-red-700 dark:text-red-400">
+                {t.voidBillBtn} #{voidTarget.id}
+              </h3>
+              <button
+                type="button"
+                aria-label={t.close}
+                onClick={() => setVoidTarget(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div>
+              <label htmlFor="void-reason-input" className="block text-xs font-medium mb-1">
+                {t.voidBillReasonPrompt}
+              </label>
+              <input
+                id="void-reason-input"
+                type="text"
+                required
+                value={voidReason}
+                onChange={(e) => setVoidReason(e.target.value)}
+                className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-red-500"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setVoidTarget(null)}
+                className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700"
+              >
+                {t.cancel}
+              </button>
+              <button
+                type="submit"
+                disabled={voiding || !voidReason.trim()}
+                className="px-4 py-2 text-xs font-semibold rounded-lg bg-red-600 hover:bg-red-700 text-white disabled:opacity-50"
+              >
+                {t.voidBillBtn}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {/* Receipt Modal */}
       {receiptModal && (
@@ -385,6 +496,21 @@ export default function BillingCounter({ lang, config, api, onQueueChange, showT
                   {formatCurrencyINR(receiptModal.medicine_charges)}
                 </span>
               </div>
+              {(() => {
+                const items = parseMedicinesJson(receiptModal.bill_items_json);
+                if (!items.length) return null;
+                return (
+                  <div className="pl-3 border-l-2 border-slate-200 space-y-1 text-xs text-slate-600">
+                    {items.map((item, idx) => (
+                      <div key={`${item.medicine_name}-${idx}`} className="flex justify-between">
+                        <span>
+                          {item.medicine_name} × {item.qty}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                );
+              })()}
               {Number(receiptModal.discount) > 0 && (
                 <div className="flex justify-between">
                   <span className="text-slate-500">{t.discountField}:</span>

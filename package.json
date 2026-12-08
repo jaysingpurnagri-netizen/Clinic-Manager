@@ -14,7 +14,7 @@
     "dev:electron": "electron .",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "tsx --test src/utils/clinicLogic.test.ts",
+    "test": "tsx --test src/utils/clinicLogic.test.ts server/clinicSecurityDb.test.ts",
     "dist:win": "node scripts/deploy-win.mjs --ensure-icons-only && npm run build && electron-builder --win --x64 --publish never",
     "dist:win:zip": "node scripts/deploy-win.mjs --ensure-icons-only && npm run build && electron-builder --win zip --x64 --publish never",
     "dist:linux": "node scripts/deploy-win.mjs --ensure-icons-only && npm run build && electron-builder --linux AppImage --publish never",

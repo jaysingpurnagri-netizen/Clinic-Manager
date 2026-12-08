@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Volume2, VolumeX, Languages, Sun, Moon, Stethoscope, Clock } from 'lucide-react';
+import { Volume2, VolumeX, Languages, Sun, Moon, Stethoscope, Clock, ShieldCheck, Wifi, WifiOff } from 'lucide-react';
 import { translations } from '../i18n/translations';
+import { formatTvAnnouncementText } from '../utils/clinicLogic';
 
 export default function TokenBoard({
   lang,
@@ -14,7 +15,9 @@ export default function TokenBoard({
 }) {
   const t = translations[lang] || translations.en;
   const [voiceEnabled, setVoiceEnabled] = useState(true);
-  const lastSpokenRef = useRef(null);
+  const [connStatus, setConnStatus] = useState(() => api?.getConnectionStatus?.() || 'connected');
+  const lastAnnouncedKeyRef = useRef(null);
+  const initialMountRef = useRef(true);
 
   const clinicTitle =
     lang === 'mr' ? config?.clinic_name_mr || config?.clinic_name_en : config?.clinic_name_en;
@@ -25,13 +28,16 @@ export default function TokenBoard({
   const waitingList = queueState?.waitingList || [];
   const avgMins = Number(queueState?.avgConsultMins || config?.avg_consult_mins || 10);
 
+  useEffect(() => {
+    if (!api?.onConnectionStatus) return undefined;
+    return api.onConnectionStatus((status) => setConnStatus(status));
+  }, [api]);
+
   const speakToken = (entry) => {
     if (!entry || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
     try {
       window.speechSynthesis.cancel();
-      const text = t.tvSpeechTemplate
-        .replace('{token}', String(entry.token_number))
-        .replace('{name}', entry.full_name || '');
+      const text = formatTvAnnouncementText(entry.token_number, lang);
       const utterance = new SpeechSynthesisUtterance(text);
       utterance.lang = lang === 'mr' ? 'mr-IN' : 'en-IN';
       utterance.rate = 0.92;
@@ -43,19 +49,30 @@ export default function TokenBoard({
 
   useEffect(() => {
     if (!nowServing) return;
-    const key = `${nowServing.id}-${nowServing.token_number}`;
-    if (lastSpokenRef.current !== key) {
-      lastSpokenRef.current = key;
+    const key = `serving-${nowServing.token_number}-${nowServing.called_at || ''}`;
+    if (initialMountRef.current) {
+      initialMountRef.current = false;
+      lastAnnouncedKeyRef.current = key;
+      return;
+    }
+    if (lastAnnouncedKeyRef.current !== key) {
+      lastAnnouncedKeyRef.current = key;
       if (voiceEnabled) {
         speakToken(nowServing);
       }
     }
-  }, [nowServing?.id, nowServing?.token_number, voiceEnabled, lang]);
+  }, [nowServing?.token_number, nowServing?.called_at, voiceEnabled, lang]);
 
   useEffect(() => {
     if (!api?.onTvAnnounce) return undefined;
     return api.onTvAnnounce((payload) => {
-      if (voiceEnabled && payload?.token_number) {
+      if (!payload?.token_number) return;
+      const announceKey = payload.announceId
+        ? `id-${payload.announceId}`
+        : `manual-${payload.token_number}-${payload.called_at || ''}`;
+      if (lastAnnouncedKeyRef.current === announceKey) return;
+      lastAnnouncedKeyRef.current = announceKey;
+      if (voiceEnabled) {
         speakToken(payload);
       }
     });
@@ -67,6 +84,34 @@ export default function TokenBoard({
     }, 5000);
     return () => clearInterval(timer);
   }, [onRefreshQueue]);
+
+  const statusBadge = () => {
+    if (connStatus === 'connected') {
+      return (
+        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+          <span className="h-2 w-2 rounded-full bg-emerald-500" />
+          <Wifi className="w-3.5 h-3.5" />
+          <span>{t.statusConnected}</span>
+        </span>
+      );
+    }
+    if (connStatus === 'reconnecting') {
+      return (
+        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-400">
+          <span className="h-2 w-2 rounded-full bg-amber-500 animate-pulse" />
+          <Wifi className="w-3.5 h-3.5" />
+          <span>{t.statusReconnecting}</span>
+        </span>
+      );
+    }
+    return (
+      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-red-700 dark:text-red-400">
+        <span className="h-2 w-2 rounded-full bg-red-500" />
+        <WifiOff className="w-3.5 h-3.5" />
+        <span>{t.statusOffline}</span>
+      </span>
+    );
+  };
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 flex flex-col justify-between p-6 md:p-10">
@@ -88,12 +133,16 @@ export default function TokenBoard({
               {clinicTitle || t.appName}
             </h1>
             <p className="text-sm text-slate-500 dark:text-slate-400">
-              {doctorTitle} · {t.tvWindowTitle}
+              {doctorTitle ? `${doctorTitle} · ` : ''}
+              {t.tvWindowTitle}
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+            {statusBadge()}
+          </div>
           <button
             type="button"
             onClick={() => nowServing && speakToken(nowServing)}
@@ -144,26 +193,29 @@ export default function TokenBoard({
           <div className="my-auto py-8 text-center">
             {nowServing ? (
               <>
-                <div className="text-7xl sm:text-9xl font-bold font-mono tabular-nums text-teal-600 dark:text-teal-400 tracking-tight">
+                <div className="text-8xl sm:text-9xl font-bold font-mono tabular-nums text-teal-600 dark:text-teal-400 tracking-tight">
                   #{String(nowServing.token_number).padStart(2, '0')}
                 </div>
-                <div className="mt-4 text-3xl sm:text-4xl font-semibold">
-                  {nowServing.full_name}
-                </div>
+                <p className="mt-5 text-lg sm:text-xl font-medium text-slate-600 dark:text-slate-300">
+                  {formatTvAnnouncementText(nowServing.token_number, lang)}
+                </p>
               </>
             ) : (
               <div className="text-2xl text-slate-500 dark:text-slate-400">{t.noActivePatient}</div>
             )}
           </div>
 
-          <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-sm text-slate-500 dark:text-slate-400">
+          <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-sm text-slate-500 dark:text-slate-400">
             <div className="inline-flex items-center gap-2">
               <Clock className="w-4 h-4 text-teal-600 dark:text-teal-400" />
               <span>
                 {t.tvEstWait}: ~{(waitingList.length + (nowServing ? 1 : 0)) * avgMins} {t.minsUnit}
               </span>
             </div>
-            <span>{t.tvLastUpdated}</span>
+            <span className="inline-flex items-center gap-1.5 text-xs">
+              <ShieldCheck className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
+              <span>{t.privacyTvNotice}</span>
+            </span>
           </div>
         </section>
 
@@ -185,14 +237,16 @@ export default function TokenBoard({
             <div className="space-y-3">
               {waitingList.slice(0, 6).map((item, idx) => (
                 <div
-                  key={item.id}
+                  key={item.id || item.token_number}
                   className="flex items-center justify-between px-5 py-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800"
                 >
-                  <div className="flex items-center gap-4 min-w-0">
+                  <div className="flex items-center gap-3 min-w-0">
                     <span className="text-2xl font-bold font-mono tabular-nums text-teal-600 dark:text-teal-400 shrink-0">
                       #{String(item.token_number).padStart(2, '0')}
                     </span>
-                    <span className="text-lg font-medium truncate">{item.full_name}</span>
+                    <span className="text-sm font-medium text-slate-500 dark:text-slate-400">
+                      {t.tokenPrefix}{item.token_number}
+                    </span>
                   </div>
                   <span className="text-sm text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
                     ~{(idx + (nowServing ? 1 : 0)) * avgMins} {t.minsUnit}

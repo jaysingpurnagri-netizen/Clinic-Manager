@@ -11,11 +11,13 @@ import {
   Edit3,
   Settings,
   Copy,
+  ShieldCheck,
+  AlertTriangle,
 } from 'lucide-react';
 import { translations } from '../i18n/translations';
-import { formatInstallationCode } from '../utils/clinicLogic';
+import { formatInstallationCode, validateNewStaffPin } from '../utils/clinicLogic';
 
-export default function DataSettings({ lang, config, api, onOpenSetup, showToast }) {
+export default function DataSettings({ lang, config, api, bootstrap, onSwitchMode, onOpenSetup, showToast }) {
   const t = translations[lang] || translations.en;
 
   const [staffList, setStaffList] = useState([]);
@@ -23,6 +25,8 @@ export default function DataSettings({ lang, config, api, onOpenSetup, showToast
   const [staffName, setStaffName] = useState('');
   const [staffRole, setStaffRole] = useState('RECEPTION');
   const [staffPin, setStaffPin] = useState('');
+  const [backupPassphrase, setBackupPassphrase] = useState('');
+  const [auditData, setAuditData] = useState({ events: [], warnings: [] });
 
   const loadStaff = async () => {
     const list = await api.getStaff();
@@ -31,10 +35,31 @@ export default function DataSettings({ lang, config, api, onOpenSetup, showToast
 
   useEffect(() => {
     loadStaff();
+    api.getSecurityAuditLog?.().then((res) => {
+      if (res?.ok) {
+        setAuditData({
+          events: Array.isArray(res.events) ? res.events : [],
+          warnings: Array.isArray(res.warnings) ? res.warnings : [],
+        });
+      }
+    });
   }, [api]);
 
+  const mapRestoreError = (errCode) => {
+    if (errCode === 'BACKUP_PASSPHRASE_REQUIRED') return t.backupPassphraseRequiredError;
+    if (errCode === 'INVALID_BACKUP_PASSPHRASE') return t.invalidBackupPassphraseError;
+    if (errCode === 'BACKUP_CHECKSUM_MISMATCH') return t.backupChecksumError;
+    if (errCode === 'FILE_TOO_LARGE') return t.restoreFileTooLargeError;
+    return t.invalidDbBackupError;
+  };
+
   const handleBackupNow = async () => {
-    const res = await api.createBackup();
+    const pass = backupPassphrase.trim();
+    if (pass && pass.length < 8) {
+      showToast(t.backupPassphraseRequiredError, 'error');
+      return;
+    }
+    const res = await api.createBackup(pass);
     if (res?.ok) {
       showToast(`${t.backupSuccessToast} (${res.filePath})`, 'success');
     } else if (!res?.canceled) {
@@ -43,7 +68,12 @@ export default function DataSettings({ lang, config, api, onOpenSetup, showToast
   };
 
   const handleBackupUsb = async () => {
-    const res = await api.backupToCustomFolder();
+    const pass = backupPassphrase.trim();
+    if (pass && pass.length < 8) {
+      showToast(t.backupPassphraseRequiredError, 'error');
+      return;
+    }
+    const res = await api.backupToCustomFolder(pass);
     if (res?.ok) {
       showToast(`${t.backupSuccessToast} (${res.filePath})`, 'success');
     } else if (!res?.canceled) {
@@ -52,33 +82,31 @@ export default function DataSettings({ lang, config, api, onOpenSetup, showToast
   };
 
   const handleRestoreElectron = async () => {
-    const res = await api.restoreBackup();
+    const res = await api.restoreBackup(null, backupPassphrase.trim());
     if (res?.ok) {
       showToast(t.restoreSuccessToast, 'success');
       setTimeout(() => window.location.reload(), 800);
     } else if (!res?.canceled) {
-      showToast(res?.error === 'INVALID_DB' ? t.invalidDbBackupError : t.genericSaveError, 'error');
+      showToast(mapRestoreError(res?.error), 'error');
     }
   };
 
   const handleRestoreBrowserFile = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (file.size > 10 * 1024 * 1024) {
+    if (file.size > 15 * 1024 * 1024) {
       showToast(t.restoreFileTooLargeError, 'error');
       e.target.value = '';
       return;
     }
     try {
       const buf = await file.arrayBuffer();
-      const res = await api.restoreBackup(buf);
+      const res = await api.restoreBackup(buf, backupPassphrase.trim());
       if (res?.ok) {
         showToast(t.restoreSuccessToast, 'success');
         setTimeout(() => window.location.reload(), 800);
-      } else if (res?.error === 'FILE_TOO_LARGE') {
-        showToast(t.restoreFileTooLargeError, 'error');
       } else {
-        showToast(res?.error === 'INVALID_DB' ? t.invalidDbBackupError : t.genericSaveError, 'error');
+        showToast(mapRestoreError(res?.error), 'error');
       }
     } catch {
       showToast(t.invalidDbBackupError, 'error');
@@ -106,9 +134,19 @@ export default function DataSettings({ lang, config, api, onOpenSetup, showToast
   const handleSaveStaff = async (e) => {
     e.preventDefault();
     const cleanPin = staffPin.trim();
-    if (!staffName.trim() || (!editingStaffId && !/^\d{4,6}$/.test(cleanPin)) || (editingStaffId && cleanPin && !/^\d{4,6}$/.test(cleanPin))) {
+    if (!staffName.trim()) {
       showToast(t.pinFormatError, 'error');
       return;
+    }
+    if (!editingStaffId || cleanPin) {
+      const check = validateNewStaffPin(cleanPin);
+      if (!check.ok) {
+        showToast(
+          check.error === 'PIN_TOO_TRIVIAL' ? t.pinTooTrivialError : t.pinTooWeakError,
+          'error'
+        );
+        return;
+      }
     }
     const updated = await api.saveStaff({
       ...(editingStaffId ? { id: editingStaffId } : {}),
@@ -122,7 +160,9 @@ export default function DataSettings({ lang, config, api, onOpenSetup, showToast
       showToast(t.staffSavedToast, 'success');
     } else if (updated?.error === 'DUPLICATE_PIN') {
       showToast(t.duplicatePinError, 'error');
-    } else if (updated?.error === 'INVALID_STAFF_INPUT') {
+    } else if (updated?.error === 'PIN_TOO_TRIVIAL') {
+      showToast(t.pinTooTrivialError, 'error');
+    } else if (updated?.error === 'PIN_TOO_WEAK' || updated?.error === 'INVALID_STAFF_INPUT') {
       showToast(t.pinFormatError, 'error');
     } else {
       showToast(t.genericSaveError, 'error');
@@ -155,6 +195,8 @@ export default function DataSettings({ lang, config, api, onOpenSetup, showToast
     return t.roleReception;
   };
 
+  const currentMode = bootstrap?.mode === 'demo' ? 'demo' : 'production';
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -163,14 +205,25 @@ export default function DataSettings({ lang, config, api, onOpenSetup, showToast
           <p className="text-sm text-slate-500 dark:text-slate-400">{t.settingsSubtitle}</p>
         </div>
 
-        <button
-          type="button"
-          onClick={onOpenSetup}
-          className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap self-start sm:self-auto"
-        >
-          <Settings className="w-4 h-4 text-teal-600 dark:text-teal-400" />
-          <span>{t.runSetupWizardLink}</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          {typeof onSwitchMode === 'function' && bootstrap?.mode !== 'browser' && (
+            <button
+              type="button"
+              onClick={() => onSwitchMode(currentMode === 'demo' ? 'production' : 'demo')}
+              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-lg border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/30 whitespace-nowrap"
+            >
+              <span>{currentMode === 'demo' ? t.switchToProductionBtn : t.tryDemoModeBtn}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onOpenSetup}
+            className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+          >
+            <Settings className="w-4 h-4 text-teal-600 dark:text-teal-400" />
+            <span>{t.runSetupWizardLink}</span>
+          </button>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -209,6 +262,20 @@ export default function DataSettings({ lang, config, api, onOpenSetup, showToast
               )}
             </div>
 
+            <div>
+              <label htmlFor="backup-passphrase" className="block text-xs font-medium mb-1">
+                {t.backupPassphraseLabel}
+              </label>
+              <input
+                id="backup-passphrase"
+                type="password"
+                value={backupPassphrase}
+                onChange={(e) => setBackupPassphrase(e.target.value)}
+                placeholder={t.backupPassphrasePlaceholder}
+                className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-teal-500"
+              />
+            </div>
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <button
                 type="button"
@@ -241,7 +308,12 @@ export default function DataSettings({ lang, config, api, onOpenSetup, showToast
                 <label className="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap">
                   <Upload className="w-4 h-4" />
                   <span>{t.restoreBackupBtn}</span>
-                  <input type="file" accept=".db,.sqlite" className="hidden" onChange={handleRestoreBrowserFile} />
+                  <input
+                    type="file"
+                    accept=".clinicbak,.db,.sqlite"
+                    className="hidden"
+                    onChange={handleRestoreBrowserFile}
+                  />
                 </label>
               )}
 
@@ -300,114 +372,168 @@ export default function DataSettings({ lang, config, api, onOpenSetup, showToast
           </div>
         </div>
 
-        {/* Staff PIN Management */}
-        <div className="lg:col-span-6 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-5">
-          <div className="flex items-center gap-2 border-b border-slate-200 dark:border-slate-800 pb-3">
-            <KeyRound className="w-4 h-4 text-teal-600 dark:text-teal-400" />
-            <h2 className="font-semibold text-base">{t.staffPinsTitle}</h2>
-          </div>
+        {/* Staff PIN Management & Security Audit */}
+        <div className="lg:col-span-6 space-y-6">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-5">
+            <div className="flex items-center gap-2 border-b border-slate-200 dark:border-slate-800 pb-3">
+              <KeyRound className="w-4 h-4 text-teal-600 dark:text-teal-400" />
+              <h2 className="font-semibold text-base">{t.staffPinsTitle}</h2>
+            </div>
 
-          <form onSubmit={handleSaveStaff} className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
-            <div className="sm:col-span-5">
-              <label htmlFor="staff-name" className="block text-xs font-medium mb-1">
-                {t.staffNameLabel}
-              </label>
-              <input
-                id="staff-name"
-                type="text"
-                value={staffName}
-                onChange={(e) => setStaffName(e.target.value)}
-                className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-              />
-            </div>
-            <div className="sm:col-span-4">
-              <label htmlFor="staff-role" className="block text-xs font-medium mb-1">
-                {t.staffRoleLabel}
-              </label>
-              <select
-                id="staff-role"
-                value={staffRole}
-                onChange={(e) => setStaffRole(e.target.value)}
-                className="w-full px-2.5 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-              >
-                <option value="OWNER">{t.roleOwner}</option>
-                <option value="DOCTOR">{t.roleDoctor}</option>
-                <option value="RECEPTION">{t.roleReception}</option>
-                <option value="PHARMACY">{t.rolePharmacy}</option>
-              </select>
-            </div>
-            <div className="sm:col-span-3">
-              <label htmlFor="staff-pin" className="block text-xs font-medium mb-1">
-                {t.staffPinLabel}
-              </label>
-              <input
-                id="staff-pin"
-                type="password"
-                inputMode="numeric"
-                maxLength={6}
-                placeholder={editingStaffId ? t.staffPinEditHint : '4–6 digits'}
-                value={staffPin}
-                onChange={(e) => setStaffPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                className="w-full px-3 py-2 text-sm font-mono tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-              />
-            </div>
-            <div className="sm:col-span-12 flex flex-wrap items-center gap-2">
-              <button
-                type="submit"
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold rounded-lg bg-teal-600 hover:bg-teal-700 text-white"
-              >
-                <Plus className="w-4 h-4" />
-                <span>{editingStaffId ? t.updateStaffBtn : t.addStaffBtn}</span>
-              </button>
-              {editingStaffId && (
-                <button
-                  type="button"
-                  onClick={resetStaffForm}
-                  className="px-4 py-2 text-sm font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+            <form onSubmit={handleSaveStaff} className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+              <div className="sm:col-span-5">
+                <label htmlFor="staff-name" className="block text-xs font-medium mb-1">
+                  {t.staffNameLabel}
+                </label>
+                <input
+                  id="staff-name"
+                  type="text"
+                  value={staffName}
+                  onChange={(e) => setStaffName(e.target.value)}
+                  className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                />
+              </div>
+              <div className="sm:col-span-4">
+                <label htmlFor="staff-role" className="block text-xs font-medium mb-1">
+                  {t.staffRoleLabel}
+                </label>
+                <select
+                  id="staff-role"
+                  value={staffRole}
+                  onChange={(e) => setStaffRole(e.target.value)}
+                  className="w-full px-2.5 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                 >
-                  {t.cancel}
+                  <option value="OWNER">{t.roleOwner}</option>
+                  <option value="DOCTOR">{t.roleDoctor}</option>
+                  <option value="RECEPTION">{t.roleReception}</option>
+                  <option value="PHARMACY">{t.rolePharmacy}</option>
+                </select>
+              </div>
+              <div className="sm:col-span-3">
+                <label htmlFor="staff-pin" className="block text-xs font-medium mb-1">
+                  {t.staffPinLabel}
+                </label>
+                <input
+                  id="staff-pin"
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={8}
+                  placeholder={editingStaffId ? t.staffPinEditHint : '6–8 digits'}
+                  value={staffPin}
+                  onChange={(e) => setStaffPin(e.target.value.replace(/\D/g, '').slice(0, 8))}
+                  className="w-full px-3 py-2 text-sm font-mono tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                />
+              </div>
+              <div className="sm:col-span-12 flex flex-wrap items-center gap-2">
+                <button
+                  type="submit"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold rounded-lg bg-teal-600 hover:bg-teal-700 text-white"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>{editingStaffId ? t.updateStaffBtn : t.addStaffBtn}</span>
                 </button>
-              )}
-            </div>
-          </form>
+                {editingStaffId && (
+                  <button
+                    type="button"
+                    onClick={resetStaffForm}
+                    className="px-4 py-2 text-sm font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    {t.cancel}
+                  </button>
+                )}
+              </div>
+            </form>
 
-          <div className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
-            {staffList.map((s) => (
-              <div key={s.id} className="py-2.5 flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="font-semibold truncate">{s.name}</div>
-                  <div className="text-xs text-slate-500 dark:text-slate-400">
-                    {roleLabel(s.role)} · <span className="font-mono">{t.pinNotShownHint}</span>
+            <div className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
+              {staffList.map((s) => (
+                <div key={s.id} className="py-2.5 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="font-semibold truncate">{s.name}</span>
+                      {Number(s.must_change_pin) === 1 && (
+                        <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 shrink-0">
+                          {t.mustChangePinBadge}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xs text-slate-500 dark:text-slate-400">
+                      {roleLabel(s.role)} · <span className="font-mono">{t.pinNotShownHint}</span>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      aria-label={`${t.edit} ${s.name}`}
+                      onClick={() => {
+                        setEditingStaffId(s.id);
+                        setStaffName(s.name || '');
+                        setStaffRole(s.role || 'RECEPTION');
+                        setStaffPin('');
+                      }}
+                      className="p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
+                    >
+                      <Edit3 className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`${t.delete} ${s.name}`}
+                      onClick={() => handleDeleteStaff(s.id)}
+                      className="p-1.5 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
                   </div>
                 </div>
-                <div className="flex items-center gap-1 shrink-0">
-                  <button
-                    type="button"
-                    aria-label={`${t.edit} ${s.name}`}
-                    onClick={() => {
-                      setEditingStaffId(s.id);
-                      setStaffName(s.name || '');
-                      setStaffRole(s.role || 'RECEPTION');
-                      setStaffPin('');
-                    }}
-                    className="p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
-                  >
-                    <Edit3 className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`${t.delete} ${s.name}`}
-                    onClick={() => handleDeleteStaff(s.id)}
-                    className="p-1.5 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Security Audit Log & Migration Notices */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+            <div className="flex items-center gap-2 border-b border-slate-200 dark:border-slate-800 pb-3">
+              <ShieldCheck className="w-4 h-4 text-teal-600 dark:text-teal-400" />
+              <h2 className="font-semibold text-base">{t.securityAuditTitle}</h2>
+            </div>
+
+            {auditData.warnings.length > 0 && (
+              <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 space-y-1.5">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-800 dark:text-amber-300">
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  <span>{t.migrationWarningsTitle}</span>
                 </div>
+                {auditData.warnings.map((w) => (
+                  <div key={w.id} className="text-xs text-amber-900 dark:text-amber-200">
+                    {w.detail}
+                  </div>
+                ))}
               </div>
-            ))}
+            )}
+
+            {auditData.events.length === 0 ? (
+              <p className="text-xs text-slate-500 dark:text-slate-400">{t.noSecurityEvents}</p>
+            ) : (
+              <div className="max-h-48 overflow-y-auto divide-y divide-slate-200 dark:divide-slate-800 text-xs">
+                {auditData.events.slice(0, 15).map((ev) => (
+                  <div key={ev.id} className="py-2 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                        {ev.event_type}
+                      </span>
+                      {ev.actor_role && (
+                        <span className="ml-2 text-slate-500 dark:text-slate-400">{ev.actor_role}</span>
+                      )}
+                    </div>
+                    <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 shrink-0">
+                      {ev.created_at}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       </div>
     </div>
   );
 }
+

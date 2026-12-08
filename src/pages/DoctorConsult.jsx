@@ -19,8 +19,10 @@ import {
 import { translations } from '../i18n/translations';
 import {
   applyPrescriptionTemplate,
+  calculateConsultationMedicineCharges,
   CLINIC_RX_NOTE_PRESETS,
   estimateDosageQuantity,
+  formatCurrencyINR,
   formatPrescriptionWhatsAppText,
   getTodayIsoDate,
   parseMedicinesJson,
@@ -77,6 +79,7 @@ export default function DoctorConsult({
   const [previewSnapshot, setPreviewSnapshot] = useState(null);
   const [lastSavedRx, setLastSavedRx] = useState(null);
   const [saving, setSaving] = useState(false);
+  const [rxLocked, setRxLocked] = useState(false);
 
   const resolvedHeader = useMemo(
     () => resolveRxHeaderConfig({ config, override: headerOverride, lang }),
@@ -157,14 +160,24 @@ export default function DoctorConsult({
     return entries.filter((e) => e.status === 'SERVING' || e.status === 'WAITING');
   }, [queueState]);
 
+  const completedEditableQueue = useMemo(() => {
+    const entries = queueState?.entries || [];
+    return entries.filter((e) => e.status === 'COMPLETED');
+  }, [queueState]);
+
   const activePatient = useMemo(() => {
-    if (!selectableQueue.length) return null;
+    const entries = queueState?.entries || [];
     if (selectedTokenId) {
-      const match = selectableQueue.find((e) => e.id === selectedTokenId);
-      if (match) return match;
+      const exactMatch = entries.find(
+        (e) =>
+          e.id === selectedTokenId &&
+          (e.status === 'SERVING' || e.status === 'WAITING' || e.status === 'COMPLETED')
+      );
+      if (exactMatch) return exactMatch;
     }
+    if (!selectableQueue.length) return null;
     return selectableQueue.find((e) => e.status === 'SERVING') || selectableQueue[0];
-  }, [selectableQueue, selectedTokenId]);
+  }, [queueState, selectableQueue, selectedTokenId]);
 
   useEffect(() => {
     api.getMedicines().then((list) => setMedicinesInventory(Array.isArray(list) ? list : []));
@@ -212,6 +225,77 @@ export default function DoctorConsult({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [showRxPreview]);
 
+  useEffect(() => {
+    let active = true;
+    if (!activePatient?.id) {
+      setRxLocked(false);
+      return undefined;
+    }
+    if (activePatient.status === 'BILLED') {
+      setRxLocked(true);
+    } else {
+      setRxLocked(false);
+    }
+    if (activePatient.status === 'COMPLETED' && api?.getConsultationDetails) {
+      api.getConsultationDetails(activePatient.id).then((details) => {
+        if (!active || !details) return;
+        const rx = details.existingRx;
+        if (rx) {
+          setVitals({
+            bp: rx.bp || '',
+            pulse: rx.pulse || '',
+            temp: rx.temp || '',
+            weight: rx.weight || '',
+            spo2: rx.spo2 || '',
+          });
+          setDiagnosis(rx.diagnosis || '');
+          setAdvice(rx.advice || '');
+          setRxNote(rx.rx_note || '');
+          setFollowupDays(Number(rx.followup_days) || 0);
+          setRxLocked(Boolean(Number(rx.is_locked) === 1 || activePatient.status === 'BILLED'));
+          let parsedRaw = [];
+          try {
+            const rawArr = JSON.parse(rx.medicines_json || '[]');
+            if (Array.isArray(rawArr)) parsedRaw = rawArr;
+          } catch {
+            parsedRaw = [];
+          }
+          setRxMedicines(
+            parsedRaw
+              .filter((m) => m && typeof m === 'object' && String(m.medicine_name || '').trim())
+              .map((m) => ({
+                medicine_id: m.medicine_id || null,
+                medicine_name: String(m.medicine_name).trim(),
+                dosage: String(m.dosage || '1-0-1').trim() || '1-0-1',
+                timing: String(m.timing || 'after_food').trim() || 'after_food',
+                duration_days: Math.max(1, Number(m.duration_days) || 1),
+                qty:
+                  Number(m.qty) > 0
+                    ? Math.round(Number(m.qty))
+                    : estimateDosageQuantity(m.dosage || '1-0-1', m.duration_days || 1),
+                dispense_from_clinic: m.dispense_from_clinic !== false,
+              }))
+          );
+        } else {
+          setVitals({ bp: '', pulse: '', temp: '', weight: '', spo2: '' });
+          setDiagnosis('');
+          setAdvice('');
+          setRxNote('');
+          setFollowupDays(0);
+          setRxMedicines([]);
+        }
+      });
+    }
+    return () => {
+      active = false;
+    };
+  }, [activePatient?.id, activePatient?.status, api]);
+
+  const estimatedMedCharges = useMemo(
+    () => calculateConsultationMedicineCharges(rxMedicines, medicinesInventory),
+    [rxMedicines, medicinesInventory]
+  );
+
   const handleSelectPatient = async (entry) => {
     setSelectedTokenId(entry.id);
     if (entry.status === 'WAITING') {
@@ -231,6 +315,9 @@ export default function DoctorConsult({
     const nextTiming = overrideRegimen?.timing ?? timing;
     const days = Math.max(1, Number(overrideRegimen?.durationDays ?? durationDays) || 1);
     const qty = estimateDosageQuantity(nextDosage, days);
+    const inStockMatch = medicinesInventory.some(
+      (m) => String(m?.name || '').trim().toLowerCase() === name.toLowerCase()
+    );
     setRxMedicines((prev) => [
       ...prev,
       {
@@ -239,6 +326,7 @@ export default function DoctorConsult({
         timing: nextTiming,
         duration_days: days,
         qty,
+        dispense_from_clinic: inStockMatch,
       },
     ]);
     setMedSearch('');
@@ -267,7 +355,14 @@ export default function DoctorConsult({
       advice,
       followupDays,
     });
-    setRxMedicines(applied.medicines);
+    setRxMedicines(
+      applied.medicines.map((m) => ({
+        ...m,
+        dispense_from_clinic: medicinesInventory.some(
+          (inv) => String(inv?.name || '').trim().toLowerCase() === m.medicine_name.toLowerCase()
+        ),
+      }))
+    );
     setDiagnosis(applied.diagnosis);
     setAdvice(applied.advice);
     setFollowupDays(applied.followupDays);
@@ -313,7 +408,17 @@ export default function DoctorConsult({
 
   const handleCopyVisitMeds = (visit, meds) => {
     if (!Array.isArray(meds) || meds.length === 0) return;
-    setRxMedicines(meds.map((m) => ({ ...m })));
+    setRxMedicines(
+      meds.map((m) => ({
+        ...m,
+        dispense_from_clinic:
+          m.dispense_from_clinic !== undefined
+            ? Boolean(m.dispense_from_clinic)
+            : medicinesInventory.some(
+                (inv) => String(inv?.name || '').trim().toLowerCase() === String(m.medicine_name || '').toLowerCase()
+              ),
+      }))
+    );
     if (!diagnosis.trim() && visit.diagnosis) {
       setDiagnosis(visit.diagnosis);
     }
@@ -354,7 +459,21 @@ export default function DoctorConsult({
         followup_days: Number(followupDays) || 0,
       });
       if (!res || res.error || res.ok === false) {
-        showToast(t.genericSaveError, 'error');
+        if (res?.error === 'PRESCRIPTION_LOCKED_AFTER_BILLING') {
+          setRxLocked(true);
+          showToast(t.rxLockedError, 'error');
+        } else if (res?.error === 'INSUFFICIENT_STOCK') {
+          showToast(
+            `${t.insufficientStockError}: ${res.medicineName || ''} (${res.available ?? 0}/${res.requested ?? 0})`,
+            'error'
+          );
+        } else if (res?.error === 'EXPIRED_BATCH') {
+          showToast(`${t.expiredBatchError}: ${res.medicineName || ''}`, 'error');
+        } else if (res?.error === 'MEDICINE_NOT_IN_STOCK') {
+          showToast(`${t.medNotInStockError}: ${res.medicineName || ''}`, 'error');
+        } else {
+          showToast(t.genericSaveError, 'error');
+        }
         return;
       }
       if (res.queueState && !res.queueState.error) {
@@ -676,6 +795,40 @@ export default function DoctorConsult({
                 })}
               </div>
             )}
+
+            {completedEditableQueue.length > 0 && (
+              <div className="mt-4 pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
+                <h3 className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                  {t.completedEditableQueueTitle}
+                </h3>
+                <div className="space-y-1.5">
+                  {completedEditableQueue.map((entry) => {
+                    const isSelected = activePatient?.id === entry.id;
+                    return (
+                      <button
+                        key={entry.id}
+                        type="button"
+                        onClick={() => handleSelectPatient(entry)}
+                        className={`w-full text-left px-3 py-2 rounded-lg border transition-colors flex items-center justify-between gap-2 ${
+                          isSelected
+                            ? 'bg-teal-50 dark:bg-teal-950/50 border-teal-500 text-teal-950 dark:text-teal-100'
+                            : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="font-medium text-xs truncate">
+                            #{entry.token_number} · {entry.full_name}
+                          </div>
+                        </div>
+                        <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400 shrink-0">
+                          {t.edit}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
 
           <PatientMedicalHistory
@@ -793,6 +946,13 @@ export default function DoctorConsult({
                   </div>
                 )}
               </div>
+
+              {rxLocked && (
+                <div className="flex items-center gap-2 px-3.5 py-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs font-semibold text-amber-800 dark:text-amber-200">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{t.rxLockedBanner}</span>
+                </div>
+              )}
 
               {/* Vitals */}
               <div>
@@ -1082,6 +1242,7 @@ export default function DoctorConsult({
                           <th className="px-3 py-2">{t.dosageLabel}</th>
                           <th className="px-3 py-2">{t.timingLabel}</th>
                           <th className="px-3 py-2 text-right">{t.durationLabel}</th>
+                          <th className="px-3 py-2 text-center">{t.dispenseFromClinicLabel}</th>
                           <th className="px-3 py-2 text-right">{t.actions}</th>
                         </tr>
                       </thead>
@@ -1092,7 +1253,22 @@ export default function DoctorConsult({
                             <td className="px-3 py-2 font-mono tabular-nums">{item.dosage}</td>
                             <td className="px-3 py-2">{timingLabel(item.timing)}</td>
                             <td className="px-3 py-2 text-right tabular-nums">
-                              {item.duration_days} d
+                              {item.duration_days} d ({item.qty || 1})
+                            </td>
+                            <td className="px-3 py-2 text-center">
+                              <input
+                                type="checkbox"
+                                aria-label={`${t.dispenseFromClinicLabel} ${item.medicine_name}`}
+                                checked={item.dispense_from_clinic !== false}
+                                onChange={(e) =>
+                                  setRxMedicines((prev) =>
+                                    prev.map((m, i) =>
+                                      i === idx ? { ...m, dispense_from_clinic: e.target.checked } : m
+                                    )
+                                  )
+                                }
+                                className="h-4 w-4 rounded border-slate-300 text-teal-600 focus:ring-teal-500"
+                              />
                             </td>
                             <td className="px-3 py-2 text-right">
                               <button
@@ -1110,6 +1286,12 @@ export default function DoctorConsult({
                         ))}
                       </tbody>
                     </table>
+                    <div className="px-3 py-2 bg-slate-50 dark:bg-slate-950 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs">
+                      <span className="text-slate-500 dark:text-slate-400">{t.rxEstimatedMedChargesLabel}</span>
+                      <span className="font-mono font-semibold tabular-nums text-teal-700 dark:text-teal-300">
+                        {formatCurrencyINR(estimatedMedCharges)}
+                      </span>
+                    </div>
                   </div>
                 )}
               </div>
@@ -1212,18 +1394,18 @@ export default function DoctorConsult({
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    disabled={saving}
+                    disabled={saving || rxLocked}
                     onClick={() => handleSaveConsultation(true)}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg border border-teal-600 text-teal-700 dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-950/40 whitespace-nowrap"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg border border-teal-600 text-teal-700 dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-950/40 disabled:opacity-50 whitespace-nowrap"
                   >
                     <Printer className="w-4 h-4" />
                     <span>{t.saveAndPrintBtn}</span>
                   </button>
                   <button
                     type="button"
-                    disabled={saving}
+                    disabled={saving || rxLocked}
                     onClick={() => handleSaveConsultation(false)}
-                    className="inline-flex items-center gap-1.5 px-5 py-2 text-sm font-semibold rounded-lg bg-teal-600 hover:bg-teal-700 text-white whitespace-nowrap"
+                    className="inline-flex items-center gap-1.5 px-5 py-2 text-sm font-semibold rounded-lg bg-teal-600 hover:bg-teal-700 text-white disabled:opacity-50 whitespace-nowrap"
                   >
                     <CheckCircle2 className="w-4 h-4" />
                     <span>{t.saveAndCompleteBtn}</span>

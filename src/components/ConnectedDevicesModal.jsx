@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Monitor, Tv, Smartphone, Copy, Wifi, X, Volume2, ExternalLink } from 'lucide-react';
+import { Monitor, Tv, Smartphone, Copy, Wifi, X, Volume2, ExternalLink, ShieldCheck, KeyRound, Trash2 } from 'lucide-react';
 import QRCode from 'qrcode';
 import { translations } from '../i18n/translations';
 import { buildMobileInstallUrls } from '../utils/clinicLogic';
@@ -29,6 +29,15 @@ export function ConnectedDevicesModal({ lang = 'en', api, open, onClose, deviceS
   const [qrStaff, setQrStaff] = useState('');
   const [qrTv, setQrTv] = useState('');
   const [qrMobileInstall, setQrMobileInstall] = useState('');
+  const [pairingCodeInfo, setPairingCodeInfo] = useState(null);
+  const [pairedDevices, setPairedDevices] = useState([]);
+
+  const loadPairedDevices = async () => {
+    const res = await api?.listPairedDevices?.();
+    if (res?.ok && Array.isArray(res.paired)) {
+      setPairedDevices(res.paired.filter((d) => !d.revoked_at));
+    }
+  };
 
   useEffect(() => {
     if (!open) return undefined;
@@ -42,6 +51,8 @@ export function ConnectedDevicesModal({ lang = 'en', api, open, onClose, deviceS
   useEffect(() => {
     if (!open || !api?.getNetworkInfo) return;
     let active = true;
+    setPairingCodeInfo(null);
+    loadPairedDevices();
     (async () => {
       try {
         const info = await api.getNetworkInfo();
@@ -89,6 +100,25 @@ export function ConnectedDevicesModal({ lang = 'en', api, open, onClose, deviceS
       showToast?.(t.tvAnnouncedToast, 'success');
     } else {
       showToast?.(t.noActivePatient, 'info');
+    }
+  };
+
+  const handleGeneratePairingCode = async () => {
+    const res = await api?.createPairingCode?.('LAN Workstation', 'PC');
+    if (res?.ok && res.code) {
+      setPairingCodeInfo(res);
+    } else {
+      showToast?.(t.ownerRequiredError, 'error');
+    }
+  };
+
+  const handleRevokeDevice = async (deviceId) => {
+    const res = await api?.revokePairedDevice?.(deviceId);
+    if (res?.ok) {
+      showToast?.(t.deviceRevokedToast, 'info');
+      await loadPairedDevices();
+    } else {
+      showToast?.(t.genericSaveError, 'error');
     }
   };
 
@@ -227,9 +257,90 @@ export function ConnectedDevicesModal({ lang = 'en', api, open, onClose, deviceS
                     <span>{t.announceOnTvBtn}</span>
                   </button>
                 </div>
+                <div className="flex items-center gap-1.5 text-[11px] text-emerald-700 dark:text-emerald-400">
+                  <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                  <span>{t.privacyTvNotice}</span>
+                </div>
               </div>
             </div>
           </div>
+        </div>
+
+        {/* LAN Device Pairing & Root Certificate */}
+        <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-semibold text-sm">
+              <KeyRound className="w-4 h-4 text-teal-600 dark:text-teal-400" />
+              <span>{t.pairedDevicesTitle}</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {netInfo?.tlsEnabled && (
+                <a
+                  href="/api/certs/root.crt"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
+                  <span>{t.downloadRootCaBtn}</span>
+                </a>
+              )}
+              <button
+                type="button"
+                onClick={handleGeneratePairingCode}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-teal-600 hover:bg-teal-700 text-white"
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                <span>{t.generatePairingCodeBtn}</span>
+              </button>
+            </div>
+          </div>
+
+          {pairingCodeInfo?.code && (
+            <div className="p-3 rounded-lg bg-teal-50 dark:bg-teal-950/40 border border-teal-200 dark:border-teal-800 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-lg font-bold font-mono tracking-widest text-teal-800 dark:text-teal-200">
+                  {pairingCodeInfo.code}
+                </div>
+                <div className="text-[11px] text-teal-700 dark:text-teal-300">
+                  {t.pairingCodeExpiresHint}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => copyText(pairingCodeInfo.code)}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-teal-300 dark:border-teal-700 bg-white dark:bg-slate-900"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>{t.copyBtn}</span>
+              </button>
+            </div>
+          )}
+
+          {pairedDevices.length === 0 ? (
+            <p className="text-xs text-slate-500 dark:text-slate-400">{t.noPairedDevices}</p>
+          ) : (
+            <div className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
+              {pairedDevices.map((d) => (
+                <div key={d.id} className="py-2 flex items-center justify-between gap-2">
+                  <div>
+                    <div className="font-semibold text-slate-800 dark:text-slate-200">
+                      {d.label} ({d.device_type})
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
+                      {d.id}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleRevokeDevice(d.id)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg border border-red-200 dark:border-red-900 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>{t.revokeDeviceBtn}</span>
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* Mobile App Install QR (Android & iOS) */}

@@ -2,9 +2,14 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('clinicAPI', {
   isElectron: true,
+  getBootstrapState: () => ipcRenderer.invoke('clinic:getBootstrapState'),
   getConfig: () => ipcRenderer.invoke('clinic:getConfig'),
   saveConfig: (payload) => ipcRenderer.invoke('clinic:saveConfig', payload),
   verifyPin: (pin) => ipcRenderer.invoke('clinic:verifyPin', pin),
+  changeOwnPin: (currentPin, newPin) => ipcRenderer.invoke('clinic:changeOwnPin', { currentPin, newPin }),
+  signOut: () => ipcRenderer.invoke('clinic:signOut'),
+  setAppMode: (mode) => ipcRenderer.invoke('clinic:setAppMode', mode),
+  getSetupClaimToken: () => ipcRenderer.invoke('clinic:getSetupClaimToken'),
   getStaff: () => ipcRenderer.invoke('clinic:getStaff'),
   saveStaff: (staff) => ipcRenderer.invoke('clinic:saveStaff', staff),
   deleteStaff: (id) => ipcRenderer.invoke('clinic:deleteStaff', id),
@@ -21,12 +26,14 @@ contextBridge.exposeInMainWorld('clinicAPI', {
   getRxTemplates: () => ipcRenderer.invoke('clinic:getRxTemplates'),
   saveRxTemplate: (payload) => ipcRenderer.invoke('clinic:saveRxTemplate', payload),
   deleteRxTemplate: (id) => ipcRenderer.invoke('clinic:deleteRxTemplate', id),
+  getConsultationDetails: (queueId) => ipcRenderer.invoke('clinic:getConsultationDetails', queueId),
   saveConsultation: (payload) => ipcRenderer.invoke('clinic:saveConsultation', payload),
   getMedicines: () => ipcRenderer.invoke('clinic:getMedicines'),
   saveMedicine: (med) => ipcRenderer.invoke('clinic:saveMedicine', med),
   deleteMedicine: (id) => ipcRenderer.invoke('clinic:deleteMedicine', id),
   getPendingBills: () => ipcRenderer.invoke('clinic:getPendingBills'),
   createBill: (payload) => ipcRenderer.invoke('clinic:createBill', payload),
+  voidBill: (billId, reason) => ipcRenderer.invoke('clinic:voidBill', { billId, reason }),
   getTodayBillsAndSummary: (date) => ipcRenderer.invoke('clinic:getTodayBillsAndSummary', date),
   getFollowups: () => ipcRenderer.invoke('clinic:getFollowups'),
   markFollowupReminded: (rxId) => ipcRenderer.invoke('clinic:markFollowupReminded', rxId),
@@ -36,13 +43,17 @@ contextBridge.exposeInMainWorld('clinicAPI', {
   globalSearch: (query, role) => ipcRenderer.invoke('clinic:globalSearch', { query, role }),
   importBranchReport: (jsonStr) => ipcRenderer.invoke('clinic:importBranchReport', jsonStr),
   exportCsv: (type) => ipcRenderer.invoke('clinic:exportCsv', type),
-  createBackup: () => ipcRenderer.invoke('clinic:createBackup'),
-  backupToCustomFolder: () => ipcRenderer.invoke('clinic:backupToCustomFolder'),
-  restoreBackup: () => ipcRenderer.invoke('clinic:restoreBackup'),
+  createBackup: (passphrase = '') => ipcRenderer.invoke('clinic:createBackup', passphrase),
+  backupToCustomFolder: (passphrase = '') => ipcRenderer.invoke('clinic:backupToCustomFolder', passphrase),
+  restoreBackup: (_fileBytes, passphrase = '') => ipcRenderer.invoke('clinic:restoreBackup', passphrase),
   openDataFolder: () => ipcRenderer.invoke('clinic:openDataFolder'),
   uploadLogo: () => ipcRenderer.invoke('clinic:uploadLogo'),
   openTvWindow: () => ipcRenderer.invoke('clinic:openTvWindow'),
   getNetworkInfo: () => ipcRenderer.invoke('clinic:getNetworkInfo'),
+  createPairingCode: (label, deviceType = 'PC') => ipcRenderer.invoke('clinic:createPairingCode', { label, deviceType }),
+  listPairedDevices: () => ipcRenderer.invoke('clinic:listPairedDevices'),
+  revokePairedDevice: (deviceId) => ipcRenderer.invoke('clinic:revokePairedDevice', deviceId),
+  getSecurityAuditLog: () => ipcRenderer.invoke('clinic:getSecurityAuditLog'),
   announceTv: () => ipcRenderer.invoke('clinic:announceTv'),
   printCurrentPage: () => ipcRenderer.invoke('clinic:printCurrentPage'),
   savePrescriptionPdf: (suggestedName) => ipcRenderer.invoke('clinic:savePrescriptionPdf', suggestedName),
@@ -55,5 +66,25 @@ contextBridge.exposeInMainWorld('clinicAPI', {
     const handler = (_event, cfg) => callback(cfg);
     ipcRenderer.on('clinic:configUpdated', handler);
     return () => ipcRenderer.removeListener('clinic:configUpdated', handler);
+  },
+  onTvAnnounce: (callback) => {
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on('clinic:tvAnnounce', handler);
+    return () => ipcRenderer.removeListener('clinic:tvAnnounce', handler);
+  },
+  onDevicesUpdated: (callback) => {
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on('clinic:devicesUpdated', handler);
+    return () => ipcRenderer.removeListener('clinic:devicesUpdated', handler);
+  },
+  onStockUpdated: (callback) => {
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on('clinic:stockUpdated', handler);
+    return () => ipcRenderer.removeListener('clinic:stockUpdated', handler);
+  },
+  onUnauthorized: (callback) => {
+    const handler = () => callback();
+    ipcRenderer.on('clinic:unauthorized', handler);
+    return () => ipcRenderer.removeListener('clinic:unauthorized', handler);
   },
 });
