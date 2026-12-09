@@ -1,6 +1,27 @@
-import { getTodayIsoDate } from './clinicLogic';
+import { getTodayIsoDate, isExplicitTvRoute } from './clinicLogic';
 
 const DEVICE_STORAGE_KEY = 'clinic_paired_device_v1';
+const TV_PINNED_STORAGE_KEY = 'clinic_tv_pinned_v1';
+
+export function isTvDevicePinned() {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(TV_PINNED_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function setTvDevicePinned(enabled) {
+  if (typeof window === 'undefined') return;
+  try {
+    if (enabled) window.localStorage.setItem(TV_PINNED_STORAGE_KEY, '1');
+    else window.localStorage.removeItem(TV_PINNED_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+  sendWsHello();
+}
 
 let authToken = null;
 let pairedCredential = null;
@@ -68,8 +89,9 @@ export function getConnectionStatus() {
 function detectDeviceType() {
   if (typeof window === 'undefined') return 'PC';
   const params = new URLSearchParams(window.location.search);
-  if (params.get('tv') === '1') return 'TV';
   if (params.get('token')) return 'MOBILE';
+  if (isExplicitTvRoute(window.location.pathname, window.location.search)) return 'TV';
+  if (!params.get('setup') && !params.get('install') && !params.get('demo') && isTvDevicePinned()) return 'TV';
   return 'PC';
 }
 
@@ -203,6 +225,8 @@ export function connectSyncWebSocket(customOrigin = null) {
       clearPairedDeviceCredential();
       authToken = null;
       unauthorizedListeners.forEach((cb) => cb());
+    } else if (evt?.code === 4401 && detectDeviceType() !== 'PC') {
+      serverClinicAPI.getBootstrapState().catch(() => {});
     }
     setConnectionStatus('reconnecting');
     if (!wsReconnectTimer) {
@@ -493,6 +517,9 @@ export const serverClinicAPI = {
       if (full && !full.error) return full;
     }
     const boot = await this.getBootstrapState();
+    if (boot?.config) {
+      configListeners.forEach((cb) => cb(boot.config));
+    }
     return boot?.queueState || null;
   },
   async callNextPatient(targetQueueId = null) {
@@ -633,6 +660,36 @@ export const serverClinicAPI = {
       return { ok: false, error: 'UNAUTHORIZED' };
     }
     return apiFetch('/api/network-info');
+  },
+  async getPublicMirror(mirrorId) {
+    const cleanId = String(mirrorId || '').trim().toUpperCase();
+    if (!cleanId) return { ok: false, error: 'INVALID_MIRROR_ID' };
+    try {
+      const res = await fetch(`/api/public/mirror/${encodeURIComponent(cleanId)}`, {
+        headers: { Accept: 'application/json' },
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.ok) {
+        return data && typeof data === 'object'
+          ? { ...data, ok: false, status: res.status }
+          : { ok: false, error: 'MIRROR_NOT_FOUND', status: res.status };
+      }
+      return data;
+    } catch {
+      return { ok: false, error: 'NETWORK_ERROR' };
+    }
+  },
+  async getRelayPrefs() {
+    return apiFetch('/api/relay-prefs');
+  },
+  async setRelayPrefs(patch) {
+    return apiFetch('/api/relay-prefs', {
+      method: 'POST',
+      body: JSON.stringify(patch || {}),
+    });
+  },
+  async testRelayPush() {
+    return apiFetch('/api/relay-prefs/test', { method: 'POST' });
   },
   async announceTv() {
     return apiFetch('/api/tv/announce', { method: 'POST' });

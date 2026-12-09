@@ -1043,6 +1043,20 @@ function runClinicMigrations(db) {
         }
       },
     },
+    {
+      version: 5,
+      name: 'public_queue_mirrors_table',
+      run: () => {
+        db.run(`
+          CREATE TABLE IF NOT EXISTS public_queue_mirrors (
+            mirror_id TEXT PRIMARY KEY,
+            secret_hash TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+          );
+        `);
+      },
+    },
   ];
 
   for (const mig of migrations) {

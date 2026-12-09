@@ -46,6 +46,7 @@ let browserSessionUser = null;
 
 const queueListeners = new Set();
 const configListeners = new Set();
+const announceListeners = new Set();
 
 function sha256Hex(message) {
   const bytes = new TextEncoder().encode(String(message));
@@ -171,6 +172,8 @@ function getChannel() {
           const cfg = queryConfig();
           configListeners.forEach((cb) => cb(cfg));
         });
+      } else if (evt.data.type === 'tv:announce' && evt.data.payload) {
+        announceListeners.forEach((cb) => cb(evt.data.payload));
       }
     };
   }
@@ -687,6 +690,18 @@ function notifyConfigChange() {
   return cfg;
 }
 
+function notifyTvAnnounce(tokenEntry, force = false) {
+  if (!tokenEntry?.token_number) return;
+  const payload = {
+    announceId: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    id: tokenEntry.id || null,
+    token_number: tokenEntry.token_number,
+    force: Boolean(force),
+  };
+  announceListeners.forEach((cb) => cb(payload));
+  getChannel()?.postMessage({ type: 'tv:announce', payload });
+}
+
 function triggerBrowserDownload(filename, content, mimeType) {
   const blob = content instanceof Blob ? content : new Blob([content], { type: mimeType });
   const url = URL.createObjectURL(blob);
@@ -999,7 +1014,11 @@ const browserClinicAPI = {
     if (next) {
       execSql("UPDATE queue_tokens SET status = 'SERVING', called_at = CURRENT_TIMESTAMP WHERE id = ?", [next.id]);
     }
-    return notifyQueueChange();
+    const queueState = notifyQueueChange();
+    if (next) {
+      notifyTvAnnounce(next, false);
+    }
+    return queueState;
   },
   async skipToken(queueId) {
     await ensureBrowserDb();
@@ -1026,7 +1045,12 @@ const browserClinicAPI = {
       }
     }
     execSql("UPDATE queue_tokens SET status = 'SERVING', called_at = CURRENT_TIMESTAMP WHERE id = ?", [queueId]);
-    return notifyQueueChange();
+    const selected = queryOne('SELECT id, token_number FROM queue_tokens WHERE id = ?', [queueId]);
+    const queueState = notifyQueueChange();
+    if (selected) {
+      notifyTvAnnounce(selected, false);
+    }
+    return queueState;
   },
   async getPatientPastVisits(patientId) {
     await ensureBrowserDb();
@@ -1730,8 +1754,26 @@ const browserClinicAPI = {
       devices: { pc: 1, tv: 0, mobile: 0, total: 1, devices: [] },
     };
   },
+  async getPublicMirror(mirrorId) {
+    return serverClinicAPI.getPublicMirror(mirrorId);
+  },
+  async getRelayPrefs() {
+    return { ok: true, enabled: false, relayUrl: '', mirrorId: '' };
+  },
+  async setRelayPrefs() {
+    return { ok: false, error: 'SERVER_REQUIRED' };
+  },
+  async testRelayPush() {
+    return { ok: false, error: 'SERVER_REQUIRED' };
+  },
   async announceTv() {
-    return { ok: false };
+    await ensureBrowserDb();
+    const state = queryQueueState();
+    const target = state?.nowServing || null;
+    if (target) {
+      notifyTvAnnounce(target, true);
+    }
+    return { ok: Boolean(target), nowServing: target };
   },
   async signOut() {
     browserSessionUser = null;
@@ -1755,6 +1797,11 @@ const browserClinicAPI = {
     configListeners.add(cb);
     return () => configListeners.delete(cb);
   },
+  onTvAnnounce(cb) {
+    getChannel();
+    announceListeners.add(cb);
+    return () => announceListeners.delete(cb);
+  },
 };
 
 let cachedUnifiedApi = null;
@@ -1768,14 +1815,20 @@ export function getClinicAPI() {
       ...electronApi,
       signOut: () => electronApi.signOut?.(),
       getNetworkInfo: electronApi.getNetworkInfo || (() => browserClinicAPI.getNetworkInfo()),
+      getPublicMirror: electronApi.getPublicMirror || ((id) => browserClinicAPI.getPublicMirror(id)),
+      getRelayPrefs: electronApi.getRelayPrefs || (() => browserClinicAPI.getRelayPrefs()),
+      setRelayPrefs: electronApi.setRelayPrefs || ((patch) => browserClinicAPI.setRelayPrefs(patch)),
+      testRelayPush: electronApi.testRelayPush || (() => browserClinicAPI.testRelayPush()),
       announceTv: electronApi.announceTv || (() => browserClinicAPI.announceTv()),
       getConsultationDetails: electronApi.getConsultationDetails || ((qId) => browserClinicAPI.getConsultationDetails(qId)),
-      getConnectionStatus,
-      onConnectionStatus: syncEvents.onConnectionStatus,
-      onDevicesUpdated: syncEvents.onDevicesUpdated,
-      onTvAnnounce: syncEvents.onTvAnnounce,
-      onStockUpdated: syncEvents.onStockUpdated,
-      onUnauthorized: syncEvents.onUnauthorized,
+      getTvPrefs: electronApi.getTvPrefs || (async () => ({ ok: true, autoOpen: false, fullscreen: false, hasExternalDisplay: false })),
+      setTvPrefs: electronApi.setTvPrefs || (async () => ({ ok: false })),
+      getConnectionStatus: electronApi.getConnectionStatus || (() => 'connected'),
+      onConnectionStatus: electronApi.onConnectionStatus,
+      onDevicesUpdated: electronApi.onDevicesUpdated || syncEvents.onDevicesUpdated,
+      onTvAnnounce: electronApi.onTvAnnounce || syncEvents.onTvAnnounce,
+      onStockUpdated: electronApi.onStockUpdated || syncEvents.onStockUpdated,
+      onUnauthorized: electronApi.onUnauthorized || syncEvents.onUnauthorized,
     };
     return cachedUnifiedApi;
   }
@@ -1831,6 +1884,9 @@ export function getClinicAPI() {
     'restoreBackup',
     'openDataFolder',
     'getNetworkInfo',
+    'getRelayPrefs',
+    'setRelayPrefs',
+    'testRelayPush',
     'announceTv',
     'printCurrentPage',
     'savePrescriptionPdf',
@@ -1844,6 +1900,9 @@ export function getClinicAPI() {
     },
     getLastBootstrap() {
       return serverClinicAPI.getLastBootstrap();
+    },
+    getPublicMirror(mirrorId) {
+      return serverClinicAPI.getPublicMirror(mirrorId);
     },
     getConnectionStatus,
     onConnectionStatus: syncEvents.onConnectionStatus,
@@ -1864,7 +1923,14 @@ export function getClinicAPI() {
       };
     },
     onDevicesUpdated: syncEvents.onDevicesUpdated,
-    onTvAnnounce: syncEvents.onTvAnnounce,
+    onTvAnnounce(cb) {
+      const u1 = syncEvents.onTvAnnounce(cb);
+      const u2 = browserClinicAPI.onTvAnnounce(cb);
+      return () => {
+        u1();
+        u2();
+      };
+    },
     onStockUpdated: syncEvents.onStockUpdated,
     onUnauthorized: syncEvents.onUnauthorized,
   };

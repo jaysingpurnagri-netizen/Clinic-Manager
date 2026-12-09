@@ -6,6 +6,8 @@ contextBridge.exposeInMainWorld('clinicAPI', {
   getBootstrapState: () => ipcRenderer.invoke('clinic:getBootstrapState'),
   getConfig: () => ipcRenderer.invoke('clinic:getConfig'),
   getQueueState: (visitDate) => ipcRenderer.invoke('clinic:getQueueState', visitDate),
+  getTvPrefs: () => ipcRenderer.invoke('clinic:getTvPrefs'),
+  setTvPrefs: (patch) => ipcRenderer.invoke('clinic:setTvPrefs', patch),
   onQueueUpdated: (callback) => {
     const handler = (_event, state) => callback(state);
     ipcRenderer.on('clinic:queueUpdated', handler);

@@ -313,15 +313,36 @@ export function detectMobileInstallPlatform(
   return 'desktop';
 }
 
+export function isExplicitTvRoute(pathname: unknown = '', search: unknown = ''): boolean {
+  const cleanPath = String(pathname || '').trim().replace(/\/+$/, '') || '/';
+  if (cleanPath.toLowerCase() === '/tv') return true;
+  const rawSearch = String(search || '').trim();
+  if (!rawSearch) return false;
+  const params = new URLSearchParams(rawSearch.startsWith('?') ? rawSearch.slice(1) : rawSearch);
+  return params.get('tv') === '1';
+}
+
+export function isTvAutoSetupQuery(pathname: unknown = '', search: unknown = ''): boolean {
+  if (!isExplicitTvRoute(pathname, search)) return false;
+  const rawSearch = String(search || '').trim();
+  if (!rawSearch) return false;
+  const params = new URLSearchParams(rawSearch.startsWith('?') ? rawSearch.slice(1) : rawSearch);
+  return params.get('auto') === '1';
+}
+
 export function buildMobileInstallUrls(baseOrigin: unknown): {
   staffAppUrl: string;
   tvDisplayUrl: string;
+  tvShortUrl: string;
+  tvAutoDisplayUrl: string;
   mobileInstallUrl: string;
 } {
   const cleanOrigin = String(baseOrigin || 'http://localhost:3000').trim().replace(/\/+$/, '');
   return {
     staffAppUrl: cleanOrigin,
     tvDisplayUrl: `${cleanOrigin}/?tv=1`,
+    tvShortUrl: `${cleanOrigin}/tv`,
+    tvAutoDisplayUrl: `${cleanOrigin}/tv?auto=1`,
     mobileInstallUrl: `${cleanOrigin}/?install=1`,
   };
 }
@@ -903,6 +924,133 @@ export function formatTvAnnouncementText(tokenNumber: number | string, lang: 'en
   return `Token number ${tok}, please proceed to the doctor cabin.`;
 }
 
+export function formatTvAnnouncementPhoneticMarathi(tokenNumber: number | string): string {
+  const tok = String(tokenNumber || '').trim();
+  return `Token number ${tok}, kripaya doctor cabin madhe yave.`;
+}
+
+export type TvVoiceLanguageMode = 'auto' | 'en' | 'mr' | 'both';
+
+export interface SpeechVoiceDescriptor {
+  lang?: string;
+  name?: string;
+  localService?: boolean;
+  default?: boolean;
+}
+
+export interface SelectedSpeechVoice<T extends SpeechVoiceDescriptor = SpeechVoiceDescriptor> {
+  voice: T | null;
+  speechLang: string;
+  usesPhoneticFallback: boolean;
+}
+
+export function selectBestSpeechVoice<T extends SpeechVoiceDescriptor>(
+  voices: T[] | null | undefined,
+  targetLang: 'en' | 'mr'
+): SelectedSpeechVoice<T> {
+  const list = Array.isArray(voices) ? voices.filter((v) => v && typeof v.lang === 'string') : [];
+  const norm = (v: SpeechVoiceDescriptor) => String(v.lang || '').trim().toLowerCase().replace(/_/g, '-');
+
+  if (targetLang === 'mr') {
+    const exactMr =
+      list.find((v) => norm(v) === 'mr-in') ||
+      list.find((v) => norm(v).startsWith('mr-')) ||
+      list.find((v) => norm(v) === 'mr');
+    if (exactMr) {
+      return {
+        voice: exactMr,
+        speechLang: exactMr.lang || 'mr-IN',
+        usesPhoneticFallback: false,
+      };
+    }
+    const exactHi =
+      list.find((v) => norm(v) === 'hi-in') ||
+      list.find((v) => norm(v).startsWith('hi-')) ||
+      list.find((v) => norm(v) === 'hi');
+    if (exactHi) {
+      return {
+        voice: exactHi,
+        speechLang: exactHi.lang || 'hi-IN',
+        usesPhoneticFallback: false,
+      };
+    }
+    const enFallback =
+      list.find((v) => norm(v) === 'en-in') ||
+      list.find((v) => norm(v).startsWith('en-')) ||
+      list.find((v) => norm(v) === 'en') ||
+      null;
+    if (enFallback) {
+      return {
+        voice: enFallback,
+        speechLang: enFallback.lang || 'en-IN',
+        usesPhoneticFallback: true,
+      };
+    }
+    return {
+      voice: null,
+      speechLang: 'mr-IN',
+      usesPhoneticFallback: false,
+    };
+  }
+
+  const exactEn =
+    list.find((v) => norm(v) === 'en-in') ||
+    list.find((v) => norm(v) === 'en-gb') ||
+    list.find((v) => norm(v) === 'en-us') ||
+    list.find((v) => norm(v).startsWith('en-')) ||
+    list.find((v) => norm(v) === 'en') ||
+    list.find((v) => Boolean(v.default)) ||
+    list[0] ||
+    null;
+
+  return {
+    voice: exactEn,
+    speechLang: exactEn?.lang || 'en-IN',
+    usesPhoneticFallback: false,
+  };
+}
+
+export interface TvSpeechStep<T extends SpeechVoiceDescriptor = SpeechVoiceDescriptor> {
+  lang: 'en' | 'mr';
+  text: string;
+  voice: T | null;
+  speechLang: string;
+  usesPhoneticFallback: boolean;
+}
+
+export function buildTvSpeechSteps<T extends SpeechVoiceDescriptor>(params: {
+  tokenNumber: number | string;
+  voiceLangMode?: TvVoiceLanguageMode | string;
+  uiLang?: 'en' | 'mr';
+  voices?: T[];
+}): TvSpeechStep<T>[] {
+  const mode = String(params?.voiceLangMode || 'auto').toLowerCase();
+  const uiLang: 'en' | 'mr' = params?.uiLang === 'mr' ? 'mr' : 'en';
+  const langs: Array<'en' | 'mr'> =
+    mode === 'both'
+      ? ['mr', 'en']
+      : mode === 'mr'
+      ? ['mr']
+      : mode === 'en'
+      ? ['en']
+      : [uiLang];
+
+  return langs.map((stepLang) => {
+    const picked = selectBestSpeechVoice(params?.voices || [], stepLang);
+    const text =
+      stepLang === 'mr' && picked.usesPhoneticFallback
+        ? formatTvAnnouncementPhoneticMarathi(params.tokenNumber)
+        : formatTvAnnouncementText(params.tokenNumber, stepLang);
+    return {
+      lang: stepLang,
+      text,
+      voice: picked.voice,
+      speechLang: picked.speechLang,
+      usesPhoneticFallback: picked.usesPhoneticFallback,
+    };
+  });
+}
+
 export function calculateConsultationMedicineCharges(
   prescribed: Array<{ medicine_name?: string; qty?: number; dispense_from_clinic?: boolean }>,
   inventory: Array<{ name?: string; mrp?: number; units_per_pack?: number }>
@@ -1318,4 +1466,129 @@ export function searchPharmacyInventoryForRx(params: {
 
   return filtered.slice(0, limit).map((e) => e.suggestion);
 }
+
+export interface PatientRelayPrefsSummary {
+  enabled?: boolean;
+  relayUrl?: string;
+  mirrorId?: string;
+}
+
+export function isPrivateOrLocalOrigin(origin: unknown): boolean {
+  const raw = String(origin || '').trim();
+  if (!raw) return true;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return true;
+    const host = parsed.hostname.toLowerCase();
+    if (!host || host === 'localhost' || host === '::1' || host === '[::1]' || host === '0.0.0.0') {
+      return true;
+    }
+    if (host.endsWith('.local') || host.endsWith('.lan') || !host.includes('.')) {
+      return true;
+    }
+    const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+    if (ipv4Match) {
+      const a = Number(ipv4Match[1]);
+      const b = Number(ipv4Match[2]);
+      if (a === 10 || a === 127 || a === 0) return true;
+      if (a === 192 && b === 168) return true;
+      if (a === 172 && b >= 16 && b <= 31) return true;
+      if (a === 169 && b === 254) return true;
+      if (a === 100 && b >= 64 && b <= 127) return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+export function buildPatientLiveUrl(params: {
+  origin?: unknown;
+  tokenNumber: number | string;
+  relayPrefs?: PatientRelayPrefsSummary | null;
+}): {
+  url: string;
+  isPublicMobileData: boolean;
+  usesMirrorRelay: boolean;
+} {
+  const tok = encodeURIComponent(String(params?.tokenNumber ?? '').trim());
+  const relay = params?.relayPrefs;
+  const relayUrl = String(relay?.relayUrl || '').trim().replace(/\/+$/, '');
+  const mirrorId = String(relay?.mirrorId || '').trim().toUpperCase();
+
+  if (relay?.enabled && relayUrl && mirrorId) {
+    return {
+      url: `${relayUrl}/?mirror=${encodeURIComponent(mirrorId)}&token=${tok}`,
+      isPublicMobileData: !isPrivateOrLocalOrigin(relayUrl),
+      usesMirrorRelay: true,
+    };
+  }
+
+  const cleanOrigin = String(params?.origin || 'http://localhost:3000').trim().replace(/\/+$/, '');
+  return {
+    url: `${cleanOrigin}/?token=${tok}`,
+    isPublicMobileData: !isPrivateOrLocalOrigin(cleanOrigin),
+    usesMirrorRelay: false,
+  };
+}
+
+export function formatPatientTokenWhatsAppText(params: {
+  lang?: 'en' | 'mr';
+  clinicName?: string;
+  doctorName?: string;
+  tokenNumber: number | string;
+  nowServingToken?: number | null;
+  aheadCount: number;
+  estimatedWaitMins: number;
+  liveUrl?: string;
+  isPublicMobileData?: boolean;
+}): string {
+  const lang = params?.lang === 'mr' ? 'mr' : 'en';
+  const clinic = String(params?.clinicName || '').trim() || 'Clinic';
+  const doctor = String(params?.doctorName || '').trim();
+  const token = String(params?.tokenNumber ?? '').trim();
+  const serving =
+    params?.nowServingToken !== null && params?.nowServingToken !== undefined && Number(params.nowServingToken) > 0
+      ? `#${params.nowServingToken}`
+      : lang === 'mr'
+      ? 'लवकरच सुरू होत आहे'
+      : 'Starting soon';
+  const ahead = Math.max(0, Number(params?.aheadCount) || 0);
+  const waitMins = Math.max(0, Number(params?.estimatedWaitMins) || 0);
+  const liveUrl = String(params?.liveUrl || '').trim();
+  const isPublic = Boolean(params?.isPublicMobileData);
+
+  if (lang === 'mr') {
+    const lines = [
+      `*${clinic}*`,
+      doctor ? `डॉक्टर: ${doctor}` : '',
+      `तुमचा टोकन क्रमांक: *#${token}*`,
+      `सध्या सुरू असलेला टोकन: *${serving}*`,
+      `पुढे असलेले रुग्ण: ${ahead}`,
+      `अंदाजे प्रतीक्षा वेळ: ~${waitMins} मिनिटे`,
+    ];
+    if (liveUrl && isPublic) {
+      lines.push('', `थेट स्थिती पहा (मोबाईल डेटा / Wi-Fi शिवाय):`, liveUrl);
+    } else {
+      lines.push('', 'टीप: प्रतीक्षालयातील टीव्हीवर सध्याचा टोकन क्रमांक पहावा.');
+    }
+    return lines.filter((line) => line !== '').join('\n');
+  }
+
+  const lines = [
+    `*${clinic}*`,
+    doctor ? `Doctor: ${doctor}` : '',
+    `Your Token Number: *#${token}*`,
+    `Now Serving Token: *${serving}*`,
+    `Patients Ahead: ${ahead}`,
+    `Estimated Wait: ~${waitMins} mins`,
+  ];
+  if (liveUrl && isPublic) {
+    lines.push('', `Track live turn on mobile data (no Wi-Fi needed):`, liveUrl);
+  } else {
+    lines.push('', 'Tip: Please watch the waiting room TV board or check at Reception.');
+  }
+  return lines.filter((line) => line !== '').join('\n');
+}
+
 

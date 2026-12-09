@@ -22,6 +22,8 @@ import {
   getNextTokenNumber,
   getPatientQueuePosition,
   getUnitMrp,
+  isExplicitTvRoute,
+  isTvAutoSetupQuery,
   isValidInstallationCode,
   isValidIsoDate,
   isValidLogoDataUrl,
@@ -38,6 +40,12 @@ import {
   validateNewStaffPin,
   validateStaffPin,
   formatPrescriptionWhatsAppText,
+  isPrivateOrLocalOrigin,
+  buildPatientLiveUrl,
+  formatPatientTokenWhatsAppText,
+  formatTvAnnouncementPhoneticMarathi,
+  selectBestSpeechVoice,
+  buildTvSpeechSteps,
 } from './clinicLogic';
 import { translations } from '../i18n/translations.js';
 
@@ -381,7 +389,18 @@ test('mobile install platform detector and QR URL builder support Android, iOS, 
   const urls = buildMobileInstallUrls('http://192.168.1.45:3000/');
   assert.equal(urls.staffAppUrl, 'http://192.168.1.45:3000');
   assert.equal(urls.tvDisplayUrl, 'http://192.168.1.45:3000/?tv=1');
+  assert.equal(urls.tvShortUrl, 'http://192.168.1.45:3000/tv');
+  assert.equal(urls.tvAutoDisplayUrl, 'http://192.168.1.45:3000/tv?auto=1');
   assert.equal(urls.mobileInstallUrl, 'http://192.168.1.45:3000/?install=1');
+
+  assert.equal(isExplicitTvRoute('/', '?tv=1'), true);
+  assert.equal(isExplicitTvRoute('/tv', ''), true);
+  assert.equal(isExplicitTvRoute('/tv/', ''), true);
+  assert.equal(isExplicitTvRoute('/', ''), false);
+  assert.equal(isTvAutoSetupQuery('/tv', '?auto=1'), true);
+  assert.equal(isTvAutoSetupQuery('/', '?tv=1&auto=1'), true);
+  assert.equal(isTvAutoSetupQuery('/', '?tv=1'), false);
+  assert.equal(isTvAutoSetupQuery('/', '?auto=1'), false);
 });
 
 test('resolveRxHeaderConfig applies custom clinic name, doctor name, date, and extra header details', () => {
@@ -611,6 +630,151 @@ test('formatTvAnnouncementText outputs token-only announcements in English and M
   assert.ok(mrMsg.includes('14'));
   assert.ok(mrMsg.includes('टोकन क्रमांक'));
 });
+
+test('isPrivateOrLocalOrigin distinguishes LAN/localhost origins from public mobile-data origins', () => {
+  assert.equal(isPrivateOrLocalOrigin(''), true);
+  assert.equal(isPrivateOrLocalOrigin('http://localhost:3000'), true);
+  assert.equal(isPrivateOrLocalOrigin('http://127.0.0.1:3000'), true);
+  assert.equal(isPrivateOrLocalOrigin('https://192.168.1.50:3443'), true);
+  assert.equal(isPrivateOrLocalOrigin('http://10.0.0.5:3000'), true);
+  assert.equal(isPrivateOrLocalOrigin('http://172.16.0.2:3000'), true);
+  assert.equal(isPrivateOrLocalOrigin('http://clinic.local:3000'), true);
+  assert.equal(isPrivateOrLocalOrigin('https://clinic.example.com'), false);
+  assert.equal(isPrivateOrLocalOrigin('https://ais-pre-76pnt3lneut3pdir2ctx7q-759883829210.asia-east1.run.app'), false);
+});
+
+test('buildPatientLiveUrl switches between mirror relay and local origin', () => {
+  const relayed = buildPatientLiveUrl({
+    origin: 'http://192.168.1.25:3000',
+    tokenNumber: 18,
+    relayPrefs: {
+      enabled: true,
+      relayUrl: 'https://clinic-live.example.com/',
+      mirrorId: 'ab12cd34ef56',
+    },
+  });
+  assert.equal(relayed.url, 'https://clinic-live.example.com/?mirror=AB12CD34EF56&token=18');
+  assert.equal(relayed.isPublicMobileData, true);
+  assert.equal(relayed.usesMirrorRelay, true);
+
+  const localOnly = buildPatientLiveUrl({
+    origin: 'http://192.168.1.25:3000/',
+    tokenNumber: 18,
+    relayPrefs: { enabled: false, relayUrl: 'https://clinic-live.example.com', mirrorId: 'AB12CD34EF56' },
+  });
+  assert.equal(localOnly.url, 'http://192.168.1.25:3000/?token=18');
+  assert.equal(localOnly.isPublicMobileData, false);
+  assert.equal(localOnly.usesMirrorRelay, false);
+
+  const hostedDirect = buildPatientLiveUrl({
+    origin: 'https://clinic-live.example.com',
+    tokenNumber: 7,
+    relayPrefs: null,
+  });
+  assert.equal(hostedDirect.url, 'https://clinic-live.example.com/?token=7');
+  assert.equal(hostedDirect.isPublicMobileData, true);
+  assert.equal(hostedDirect.usesMirrorRelay, false);
+});
+
+test('formatPatientTokenWhatsAppText outputs EN/MR wait info and respects public URL flag', () => {
+  const publicEn = formatPatientTokenWhatsAppText({
+    lang: 'en',
+    clinicName: 'Seva OPD',
+    doctorName: 'Dr. Kulkarni',
+    tokenNumber: 12,
+    nowServingToken: 8,
+    aheadCount: 3,
+    estimatedWaitMins: 30,
+    liveUrl: 'https://clinic-live.example.com/?mirror=ABCD1234EFGH&token=12',
+    isPublicMobileData: true,
+  });
+  assert.ok(publicEn.includes('#12'));
+  assert.ok(publicEn.includes('#8'));
+  assert.ok(publicEn.includes('Patients Ahead: 3'));
+  assert.ok(publicEn.includes('~30 mins'));
+  assert.ok(publicEn.includes('https://clinic-live.example.com/?mirror=ABCD1234EFGH&token=12'));
+
+  const lanOnlyMr = formatPatientTokenWhatsAppText({
+    lang: 'mr',
+    clinicName: 'सेवा क्लिनिक',
+    doctorName: 'डॉ. कुलकर्णी',
+    tokenNumber: 12,
+    nowServingToken: 8,
+    aheadCount: 3,
+    estimatedWaitMins: 30,
+    liveUrl: 'http://192.168.1.20:3000/?token=12',
+    isPublicMobileData: false,
+  });
+  assert.ok(lanOnlyMr.includes('#12'));
+  assert.ok(lanOnlyMr.includes('#8'));
+  assert.ok(lanOnlyMr.includes('~30 मिनिटे'));
+  assert.equal(lanOnlyMr.includes('192.168.1.20'), false);
+});
+
+test('translations en and mr have identical key sets', () => {
+  const enKeys = Object.keys(translations.en).sort();
+  const mrKeys = Object.keys(translations.mr).sort();
+  assert.deepEqual(enKeys, mrKeys);
+});
+
+test('selectBestSpeechVoice picks Marathi, Hindi Devanagari fallback, or phonetic English cleanly', () => {
+  const withMarathi = [
+    { lang: 'en-US', name: 'English US' },
+    { lang: 'hi-IN', name: 'Hindi' },
+    { lang: 'mr-IN', name: 'Marathi' },
+  ];
+  const mrExact = selectBestSpeechVoice(withMarathi, 'mr');
+  assert.equal(mrExact.voice?.name, 'Marathi');
+  assert.equal(mrExact.usesPhoneticFallback, false);
+
+  const withHindiOnly = [
+    { lang: 'en-IN', name: 'English India' },
+    { lang: 'hi-IN', name: 'Hindi India' },
+  ];
+  const mrHindiFallback = selectBestSpeechVoice(withHindiOnly, 'mr');
+  assert.equal(mrHindiFallback.voice?.name, 'Hindi India');
+  assert.equal(mrHindiFallback.usesPhoneticFallback, false);
+
+  const englishOnly = [{ lang: 'en-US', name: 'English US' }];
+  const mrPhonetic = selectBestSpeechVoice(englishOnly, 'mr');
+  assert.equal(mrPhonetic.voice?.name, 'English US');
+  assert.equal(mrPhonetic.usesPhoneticFallback, true);
+
+  const enPick = selectBestSpeechVoice(withHindiOnly, 'en');
+  assert.equal(enPick.voice?.name, 'English India');
+  assert.equal(enPick.usesPhoneticFallback, false);
+});
+
+test('buildTvSpeechSteps handles auto, single language, both languages, and phonetic Marathi text', () => {
+  const indicVoices = [
+    { lang: 'mr-IN', name: 'Marathi' },
+    { lang: 'en-IN', name: 'English IN' },
+  ];
+  const bothSteps = buildTvSpeechSteps({
+    tokenNumber: 9,
+    voiceLangMode: 'both',
+    uiLang: 'en',
+    voices: indicVoices,
+  });
+  assert.equal(bothSteps.length, 2);
+  assert.equal(bothSteps[0].lang, 'mr');
+  assert.ok(bothSteps[0].text.includes('टोकन क्रमांक 9'));
+  assert.equal(bothSteps[1].lang, 'en');
+  assert.ok(bothSteps[1].text.includes('Token number 9'));
+
+  const englishOnlyVoices = [{ lang: 'en-US', name: 'English US' }];
+  const mrPhoneticSteps = buildTvSpeechSteps({
+    tokenNumber: 9,
+    voiceLangMode: 'mr',
+    uiLang: 'mr',
+    voices: englishOnlyVoices,
+  });
+  assert.equal(mrPhoneticSteps.length, 1);
+  assert.equal(mrPhoneticSteps[0].usesPhoneticFallback, true);
+  assert.equal(mrPhoneticSteps[0].text, formatTvAnnouncementPhoneticMarathi(9));
+});
+
+
 
 
 

@@ -1,5 +1,16 @@
-import React, { useEffect, useState } from 'react';
-import { Clock, Languages, Stethoscope, Users, CheckCircle2, AlertTriangle, Wifi, WifiOff } from 'lucide-react';
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  Clock,
+  Languages,
+  Stethoscope,
+  Users,
+  CheckCircle2,
+  AlertTriangle,
+  Wifi,
+  WifiOff,
+  RefreshCw,
+  Smartphone,
+} from 'lucide-react';
 import { translations } from '../i18n/translations';
 import { getPatientQueuePosition } from '../utils/clinicLogic';
 import { MobileInstallOptionsCard } from '../components/PWAInstallButton';
@@ -11,23 +22,41 @@ export default function PatientLive({
   api,
   queueState,
   tokenNumber,
+  mirrorId = null,
+  mirrorUpdatedAt = null,
+  mirrorError = false,
   onRefreshQueue,
 }) {
   const t = translations[lang] || translations.en;
   const [connStatus, setConnStatus] = useState(() => api?.getConnectionStatus?.() || 'connected');
+  const [refreshing, setRefreshing] = useState(false);
+  const [lastCheckedAt, setLastCheckedAt] = useState(() => Date.now());
+
   const clinicTitle =
     lang === 'mr' ? config?.clinic_name_mr || config?.clinic_name_en : config?.clinic_name_en;
   const doctorTitle =
     lang === 'mr' ? config?.doctor_name_mr || config?.doctor_name_en : config?.doctor_name_en;
 
   useEffect(() => {
-    if (!api?.onConnectionStatus) return undefined;
+    if (!api?.onConnectionStatus || mirrorId) return undefined;
     return api.onConnectionStatus((status) => setConnStatus(status));
-  }, [api]);
+  }, [api, mirrorId]);
+
+  const handleManualRefresh = useCallback(async () => {
+    if (!onRefreshQueue) return;
+    setRefreshing(true);
+    try {
+      await onRefreshQueue();
+      setLastCheckedAt(Date.now());
+    } finally {
+      setRefreshing(false);
+    }
+  }, [onRefreshQueue]);
 
   useEffect(() => {
-    const timer = setInterval(() => {
-      onRefreshQueue?.();
+    const timer = setInterval(async () => {
+      await onRefreshQueue?.();
+      setLastCheckedAt(Date.now());
     }, 5000);
     return () => clearInterval(timer);
   }, [onRefreshQueue]);
@@ -35,6 +64,10 @@ export default function PatientLive({
   const entries = queueState?.entries || [];
   const avgMins = Number(queueState?.avgConsultMins || config?.avg_consult_mins || 10);
   const pos = getPatientQueuePosition(entries, Number(tokenNumber), avgMins);
+
+  const formattedCheckedTime = new Date(
+    mirrorId && mirrorUpdatedAt ? mirrorUpdatedAt : lastCheckedAt
+  ).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 p-4 flex flex-col items-center justify-center">
@@ -53,7 +86,7 @@ export default function PatientLive({
           <button
             type="button"
             onClick={onToggleLang}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0 whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 min-h-[40px] px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0 whitespace-nowrap"
           >
             <Languages className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
             <span>{t.langToggleLabel}</span>
@@ -70,7 +103,11 @@ export default function PatientLive({
           <p className="text-xs text-slate-500 dark:text-slate-400">{t.patientLiveTitle}</p>
         </div>
 
-        {!pos.found ? (
+        {mirrorId && mirrorError && entries.length === 0 ? (
+          <div className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 text-amber-800 dark:text-amber-300 text-sm text-center">
+            {t.patientLiveMirrorUnavailable}
+          </div>
+        ) : !pos.found ? (
           <div className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 text-amber-800 dark:text-amber-300 text-sm text-center">
             {t.patientLiveNotFound}
           </div>
@@ -80,8 +117,13 @@ export default function PatientLive({
             <span>{t.patientLiveServingNowMsg}</span>
           </div>
         ) : pos.status === 'COMPLETED' || pos.status === 'BILLED' ? (
-          <div className="p-4 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-sm text-center">
-            {t.patientLiveCompletedMsg}
+          <div className="p-4 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-sm text-center space-y-1">
+            <div>{t.patientLiveCompletedMsg}</div>
+            {pos.nowServingToken && (
+              <div className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                {t.patientLiveNowServing}: #{pos.nowServingToken}
+              </div>
+            )}
           </div>
         ) : pos.status === 'SKIPPED' ? (
           <div className="p-4 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-red-700 dark:text-red-300 text-sm flex items-center gap-3">
@@ -90,11 +132,11 @@ export default function PatientLive({
           </div>
         ) : (
           <div className="grid grid-cols-3 gap-3 text-center">
-            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-              <div className="text-xs text-slate-500 dark:text-slate-400 mb-1">
+            <div className="p-3 rounded-xl bg-teal-50/70 dark:bg-teal-950/30 border border-teal-200 dark:border-teal-900">
+              <div className="text-xs text-slate-600 dark:text-slate-300 mb-1">
                 {t.patientLiveNowServing}
               </div>
-              <div className="text-xl font-bold font-mono tabular-nums">
+              <div className="text-xl font-bold font-mono tabular-nums text-teal-700 dark:text-teal-300">
                 {pos.nowServingToken ? `#${pos.nowServingToken}` : '-'}
               </div>
             </div>
@@ -117,23 +159,44 @@ export default function PatientLive({
           </div>
         )}
 
+        <button
+          type="button"
+          onClick={handleManualRefresh}
+          disabled={refreshing}
+          className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors disabled:opacity-60"
+        >
+          <RefreshCw className={`w-4 h-4 text-teal-600 dark:text-teal-400 ${refreshing ? 'animate-spin' : ''}`} />
+          <span>{t.patientLiveRefreshNowBtn}</span>
+        </button>
+
         <MobileInstallOptionsCard lang={lang} />
 
-        <div className="flex items-center justify-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-          {connStatus === 'connected' ? (
-            <Wifi className="w-3.5 h-3.5 text-emerald-500" />
+        <div className="flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
+          {mirrorId ? (
+            <>
+              <Smartphone className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
+              <span>{t.patientLiveMobileDataLabel}</span>
+            </>
           ) : (
-            <WifiOff className="w-3.5 h-3.5 text-amber-500" />
+            <>
+              {connStatus === 'connected' ? (
+                <Wifi className="w-3.5 h-3.5 text-emerald-500" />
+              ) : (
+                <WifiOff className="w-3.5 h-3.5 text-amber-500" />
+              )}
+              <span>
+                {connStatus === 'connected'
+                  ? t.statusConnected
+                  : connStatus === 'reconnecting'
+                  ? t.statusReconnecting
+                  : t.statusOffline}
+              </span>
+            </>
           )}
-          <span>
-            {connStatus === 'connected'
-              ? t.statusConnected
-              : connStatus === 'reconnecting'
-              ? t.statusReconnecting
-              : t.statusOffline}
+          <span aria-hidden="true">·</span>
+          <span className="tabular-nums">
+            {t.patientLiveLastChecked}: {formattedCheckedTime}
           </span>
-          <span>·</span>
-          <span>{t.patientLiveAutoRefresh}</span>
         </div>
       </div>
     </div>

@@ -903,3 +903,149 @@ test('Auth session persistence (HttpOnly cookie), must_change_pin gating, CSRF g
   assert.equal(postLogoutCheck.authenticated, false);
 });
 
+test('Public queue mirror relay enforces secret ownership and strips patient PHI', async (t) => {
+  const SQL = await getSqlEngine();
+  const dir = makeTempDir(t, 'clinic-mirror-relay-');
+  const ctx = createMemAdapter(SQL, dir, 'clinic.db', true);
+
+  const app = express();
+  const httpServer = http.createServer(app);
+  t.after(async () => {
+    await new Promise<void>((resolve) => {
+      httpServer.closeAllConnections?.();
+      httpServer.close(() => resolve());
+    });
+  });
+
+  lan.attachClinicSyncServer(
+    app,
+    httpServer,
+    {
+      queryAll: (sql: string, params?: any[]) => ctx.adapter.queryAll(sql, params),
+      queryOne: (sql: string, params?: any[]) => ctx.adapter.queryOne(sql, params),
+      execSql: (sql: string, params?: any[]) => ctx.adapter.execSql(sql, params),
+      runInTransaction: (fn: () => any) => ctx.adapter.runInTransaction(fn),
+      exportDbBytes: () => Buffer.from(ctx.getDb().export()),
+      exportEncryptedBackupBytes: (pass?: string) => ctx.adapter.exportEncryptedBackupBytes(pass),
+      restoreFromBuffer: (buf: Buffer, pass?: string) => ctx.adapter.restoreFromBuffer(SQL, buf, pass),
+      replaceDbBytes: () => {},
+      getDataInfo: () => ({ mode: 'production', dbPath: ctx.dbPath, data_dir: dir }),
+      port: 0,
+      isElectron: false,
+    },
+    {
+      sessionSecret: ctx.keystore!.sessionSecret,
+      isProduction: true,
+      isHostedPreview: true,
+      getAppMode: () => 'production',
+      switchAppMode: async () => ({ ok: true, mode: 'production' }),
+    }
+  );
+
+  await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', () => resolve()));
+  const addr = httpServer.address() as any;
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  const missingResp = await fetch(`${baseUrl}/api/public/mirror/NONEXISTENT9999`);
+  assert.equal(missingResp.status, 404);
+
+  const mirrorId = 'MIRROR1234567890';
+  const mirrorSecret = 'super_secret_mirror_key_24_chars_plus';
+
+  const pushResp = await fetch(`${baseUrl}/api/public/mirror/push`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      mirrorId,
+      mirrorSecret,
+      config: {
+        id: 1,
+        clinic_name_en: 'Seva Clinic',
+        doctor_name_en: 'Dr. Deshmukh',
+        avg_consult_mins: 12,
+        address: 'Private Street 9',
+        phone: '9876543210',
+        is_setup_complete: 1,
+      },
+      queueState: {
+        date: '2026-12-08',
+        nowServing: {
+          id: 1,
+          token_number: 5,
+          visit_date: '2026-12-08',
+          status: 'SERVING',
+          full_name: 'Secret Patient Name',
+          mobile: '9999988888',
+          complaint: 'Chest pain',
+          diagnosis: 'Private diagnosis',
+        },
+        waitingList: [
+          {
+            id: 2,
+            token_number: 6,
+            visit_date: '2026-12-08',
+            status: 'WAITING',
+            full_name: 'Waiting Patient',
+            mobile: '8888877777',
+            allergies: 'Penicillin',
+          },
+        ],
+        entries: [
+          {
+            id: 1,
+            token_number: 5,
+            visit_date: '2026-12-08',
+            status: 'SERVING',
+            full_name: 'Secret Patient Name',
+          },
+          {
+            id: 2,
+            token_number: 6,
+            visit_date: '2026-12-08',
+            status: 'WAITING',
+            full_name: 'Waiting Patient',
+          },
+        ],
+        completedCount: 4,
+        skippedCount: 0,
+        avgConsultMins: 12,
+      },
+    }),
+  });
+  assert.equal(pushResp.status, 200);
+  const pushJson = await pushResp.json();
+  assert.equal(pushJson.ok, true);
+  assert.equal(pushJson.mirrorId, mirrorId);
+
+  const readResp = await fetch(`${baseUrl}/api/public/mirror/${mirrorId}`);
+  assert.equal(readResp.status, 200);
+  const readJson = await readResp.json();
+  assert.equal(readJson.ok, true);
+  assert.equal(readJson.queueState.nowServing.token_number, 5);
+  assert.equal(readJson.queueState.waitingList.length, 1);
+  assert.equal(readJson.queueState.waitingList[0].token_number, 6);
+
+  // Verify zero PHI leaked in mirror response
+  const rawBody = JSON.stringify(readJson);
+  assert.equal(rawBody.includes('Secret Patient Name'), false);
+  assert.equal(rawBody.includes('Waiting Patient'), false);
+  assert.equal(rawBody.includes('9999988888'), false);
+  assert.equal(rawBody.includes('Chest pain'), false);
+  assert.equal(rawBody.includes('Penicillin'), false);
+  assert.equal(rawBody.includes('Private Street 9'), false);
+
+  // Wrong secret on existing mirrorId must be rejected with 403
+  const hijackResp = await fetch(`${baseUrl}/api/public/mirror/push`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      mirrorId,
+      mirrorSecret: 'wrong_secret_mirror_key_over_24_chars',
+      config: {},
+      queueState: {},
+    }),
+  });
+  assert.equal(hijackResp.status, 403);
+});
+
+

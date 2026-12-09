@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, Menu, safeStorage } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, Menu, safeStorage, screen } = require('electron');
 const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
@@ -10,6 +10,7 @@ const {
   applyOwnerPinReset,
   attachClinicSyncServer,
   buildCsvWithBom: sharedBuildCsvWithBom,
+  createRelayPrefsManager,
   ensureInstallationCode,
   ensureRxHeaderColumns,
   generateInstallationCode,
@@ -77,8 +78,158 @@ let DATA_DIR = '';
 let DB_PATH = '';
 let BACKUP_DIR = '';
 let EXPORT_DIR = '';
+let TV_PREFS_PATH = '';
 
 let activeElectronSession = null;
+let electronRelayManager = null;
+
+function getTvPrefsPath() {
+  if (!TV_PREFS_PATH && DATA_DIR) {
+    TV_PREFS_PATH = path.join(DATA_DIR, 'clinic-tv-prefs.json');
+  }
+  return TV_PREFS_PATH;
+}
+
+function loadTvPrefs() {
+  const defaults = { autoOpen: false, fullscreen: false, bounds: null, displayId: null };
+  try {
+    const filePath = getTvPrefsPath();
+    if (!filePath || !fs.existsSync(filePath)) return defaults;
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    const b = parsed?.bounds;
+    const validBounds =
+      b &&
+      Number.isFinite(Number(b.x)) &&
+      Number.isFinite(Number(b.y)) &&
+      Number(b.width) >= 400 &&
+      Number(b.height) >= 300
+        ? {
+            x: Math.round(Number(b.x)),
+            y: Math.round(Number(b.y)),
+            width: Math.round(Number(b.width)),
+            height: Math.round(Number(b.height)),
+          }
+        : null;
+    return {
+      autoOpen: Boolean(parsed?.autoOpen),
+      fullscreen: Boolean(parsed?.fullscreen),
+      bounds: validBounds,
+      displayId: parsed?.displayId ?? null,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+function saveTvPrefs(patch = {}) {
+  const current = loadTvPrefs();
+  const next = {
+    ...current,
+    ...patch,
+  };
+  try {
+    const filePath = getTvPrefsPath();
+    if (filePath) {
+      atomicWriteFileSync(filePath, JSON.stringify(next, null, 2));
+    }
+  } catch {
+    // ignore non-fatal pref write errors
+  }
+  return next;
+}
+
+function resolveTvWindowBounds() {
+  const prefs = loadTvPrefs();
+  const displays = screen.getAllDisplays();
+  const primary = screen.getPrimaryDisplay();
+
+  if (prefs.bounds) {
+    const b = prefs.bounds;
+    const cx = b.x + Math.round(b.width / 2);
+    const cy = b.y + Math.round(b.height / 2);
+    const matched = displays.find((d) => {
+      const wa = d.workArea;
+      return cx >= wa.x && cx <= wa.x + wa.width && cy >= wa.y && cy <= wa.y + wa.height;
+    });
+    if (matched) {
+      return b;
+    }
+  }
+
+  const external = displays.find((d) => d.id !== primary.id);
+  if (external) {
+    const wa = external.workArea;
+    return {
+      x: wa.x + 24,
+      y: wa.y + 24,
+      width: Math.max(800, Math.min(1280, wa.width - 48)),
+      height: Math.max(600, Math.min(840, wa.height - 48)),
+    };
+  }
+
+  return { width: 1200, height: 800 };
+}
+
+function openOrFocusTvWindow({ focus = true } = {}) {
+  if (tvWindow && !tvWindow.isDestroyed()) {
+    if (focus) tvWindow.focus();
+    return { ok: true };
+  }
+  const prefs = loadTvPrefs();
+  const bounds = resolveTvWindowBounds();
+  tvWindow = new BrowserWindow({
+    ...bounds,
+    title: 'Clinic Manager - Waiting Room Token Display',
+    icon: getAppIconPath(),
+    webPreferences: {
+      preload: path.join(__dirname, 'preloadTv.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  tvWindow.setMenuBarVisibility(false);
+
+  let saveTimer = null;
+  const scheduleBoundsSave = () => {
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      if (!tvWindow || tvWindow.isDestroyed()) return;
+      const isFull = tvWindow.isFullScreen();
+      const b = tvWindow.getBounds();
+      const disp = screen.getDisplayMatching(b);
+      saveTvPrefs({
+        fullscreen: isFull,
+        bounds: isFull ? loadTvPrefs().bounds : b,
+        displayId: disp?.id ?? null,
+      });
+    }, 300);
+  };
+
+  tvWindow.on('moved', scheduleBoundsSave);
+  tvWindow.on('resized', scheduleBoundsSave);
+  tvWindow.on('enter-full-screen', () => saveTvPrefs({ fullscreen: true }));
+  tvWindow.on('leave-full-screen', () => saveTvPrefs({ fullscreen: false }));
+  tvWindow.once('ready-to-show', () => {
+    if (!tvWindow || tvWindow.isDestroyed()) return;
+    if (prefs.fullscreen) {
+      tvWindow.setFullScreen(true);
+    }
+    if (!focus && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.focus();
+    }
+  });
+
+  if (isDev) {
+    tvWindow.loadURL('http://localhost:3000/?tv=1');
+  } else {
+    tvWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'), { query: { tv: '1' } });
+  }
+  tvWindow.on('closed', () => {
+    if (saveTimer) clearTimeout(saveTimer);
+    tvWindow = null;
+  });
+  return { ok: true };
+}
 
 function resolveDataDir() {
   if (process.platform === 'win32') {
@@ -383,6 +534,20 @@ function broadcastEvent(channel, fullPayload, publicPayload = null) {
       lanSync.emitConfigUpdated();
     }
   }
+  if (!suppressLanEmit && electronRelayManager && db && dbAdapter) {
+    if (channel === 'clinic:queueUpdated') {
+      const cfg = queryOne('SELECT * FROM clinic_config WHERE id = 1');
+      void electronRelayManager.pushSnapshot(
+        sanitizePublicConfig(cfg || {}),
+        publicPayload || sanitizeQueueForPublic(fullPayload)
+      );
+    } else if (channel === 'clinic:configUpdated') {
+      void electronRelayManager.pushSnapshot(
+        publicPayload || sanitizePublicConfig(fullPayload),
+        sanitizeQueueForPublic(getQueueState())
+      );
+    }
+  }
 }
 
 function handleRuleFailure(err) {
@@ -443,6 +608,7 @@ async function switchElectronMode(targetMode) {
 
 async function initDatabase() {
   DATA_DIR = resolveDataDir();
+  electronRelayManager = createRelayPrefsManager(() => DATA_DIR);
   updateActivePathsForMode(appMode);
   keystore = loadOrCreateKeystore(DATA_DIR, safeStorage);
 
@@ -985,7 +1151,7 @@ function registerIpcHandlers() {
     const auth = requireElectronRole(event, ['OWNER', 'RECEPTION', 'DOCTOR']);
     if (!auth.ok) return auth;
     const visitDate = getTodayIsoDate();
-    dbAdapter.runInTransaction(() => {
+    const selected = dbAdapter.runInTransaction(() => {
       const active = queryAll("SELECT id FROM queue_tokens WHERE visit_date = ? AND status = 'SERVING'", [visitDate]);
       for (const row of active) {
         if (row.id !== queueId) {
@@ -993,9 +1159,20 @@ function registerIpcHandlers() {
         }
       }
       execSql("UPDATE queue_tokens SET status = 'SERVING', called_at = CURRENT_TIMESTAMP WHERE id = ? AND status != 'BILLED'", [queueId]);
+      return queryOne('SELECT id, token_number FROM queue_tokens WHERE id = ?', [queueId]);
     });
     const queueState = getQueueState(visitDate);
     broadcastEvent('clinic:queueUpdated', queueState, sanitizeQueueForPublic(queueState));
+    if (selected) {
+      const announcePayload = {
+        announceId: crypto.randomUUID(),
+        id: selected.id,
+        token_number: selected.token_number,
+        force: false,
+      };
+      broadcastEvent('clinic:tvAnnounce', announcePayload, announcePayload);
+      if (lanSync) lanSync.broadcastWs('tv:announce', announcePayload);
+    }
     return queueState;
   });
 
@@ -1660,30 +1837,39 @@ function registerIpcHandlers() {
   ipcMain.handle('clinic:openTvWindow', (event) => {
     const auth = requireElectronRole(event, ['OWNER', 'RECEPTION', 'DOCTOR']);
     if (!auth.ok) return auth;
-    if (tvWindow && !tvWindow.isDestroyed()) {
-      tvWindow.focus();
-      return { ok: true };
+    return openOrFocusTvWindow({ focus: true });
+  });
+
+  ipcMain.handle('clinic:getTvPrefs', (event) => {
+    if (!isFromTvWindow(event) && !isFromMainWindow(event)) {
+      return { ok: false, error: 'FORBIDDEN' };
     }
-    tvWindow = new BrowserWindow({
-      width: 1200,
-      height: 800,
-      title: 'Clinic Manager - Waiting Room Token Display',
-      webPreferences: {
-        preload: path.join(__dirname, 'preloadTv.js'),
-        contextIsolation: true,
-        nodeIntegration: false,
-      },
-    });
-    tvWindow.setMenuBarVisibility(false);
-    if (isDev) {
-      tvWindow.loadURL('http://localhost:3000/?tv=1');
-    } else {
-      tvWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'), { query: { tv: '1' } });
+    const prefs = loadTvPrefs();
+    return {
+      ok: true,
+      autoOpen: Boolean(prefs.autoOpen),
+      fullscreen: Boolean(prefs.fullscreen),
+      hasExternalDisplay: screen.getAllDisplays().length > 1,
+    };
+  });
+
+  ipcMain.handle('clinic:setTvPrefs', (event, patch = {}) => {
+    const allowedFromTv = isFromTvWindow(event);
+    const auth = allowedFromTv ? { ok: true } : requireElectronRole(event, ['OWNER', 'RECEPTION', 'DOCTOR']);
+    if (!auth.ok) return auth;
+    const update = {};
+    if (typeof patch?.autoOpen === 'boolean') update.autoOpen = patch.autoOpen;
+    if (typeof patch?.fullscreen === 'boolean') update.fullscreen = patch.fullscreen;
+    const saved = saveTvPrefs(update);
+    if (typeof update.fullscreen === 'boolean' && tvWindow && !tvWindow.isDestroyed()) {
+      tvWindow.setFullScreen(update.fullscreen);
     }
-    tvWindow.on('closed', () => {
-      tvWindow = null;
-    });
-    return { ok: true };
+    return {
+      ok: true,
+      autoOpen: Boolean(saved.autoOpen),
+      fullscreen: Boolean(saved.fullscreen),
+      hasExternalDisplay: screen.getAllDisplays().length > 1,
+    };
   });
 
   ipcMain.handle('clinic:printCurrentPage', (event) => {
@@ -1738,6 +1924,51 @@ function registerIpcHandlers() {
       httpsUrls,
       currentOrigin: lanUrls[0] || `http://localhost:${LAN_PORT}`,
       devices: lanSync ? lanSync.getDeviceSummary() : { pc: 1, tv: tvWindow ? 1 : 0, mobile: 0, total: 1, devices: [] },
+    };
+  });
+
+  ipcMain.handle('clinic:getRelayPrefs', (event) => {
+    const auth = requireElectronRole(event, ['OWNER', 'RECEPTION', 'DOCTOR', 'PHARMACY']);
+    if (!auth.ok) return auth;
+    return electronRelayManager
+      ? electronRelayManager.getPublicSummary()
+      : { ok: false, error: 'RELAY_NOT_INITIALIZED' };
+  });
+
+  ipcMain.handle('clinic:setRelayPrefs', async (event, patch = {}) => {
+    const auth = requireElectronRole(event, ['OWNER', 'RECEPTION']);
+    if (!auth.ok) return auth;
+    if (!electronRelayManager) return { ok: false, error: 'RELAY_NOT_INITIALIZED' };
+    const saved = electronRelayManager.save({
+      enabled: patch?.enabled,
+      relayUrl: patch?.relayUrl,
+      rotateMirror: patch?.rotateMirror,
+    });
+    if (!saved.ok) return saved;
+    if (saved.enabled && saved.relayUrl) {
+      const cfg = queryOne('SELECT * FROM clinic_config WHERE id = 1');
+      await electronRelayManager.pushSnapshot(
+        sanitizePublicConfig(cfg || {}),
+        sanitizeQueueForPublic(getQueueState())
+      );
+    }
+    return electronRelayManager.getPublicSummary();
+  });
+
+  ipcMain.handle('clinic:testRelayPush', async (event) => {
+    const auth = requireElectronRole(event, ['OWNER', 'RECEPTION']);
+    if (!auth.ok) return auth;
+    if (!electronRelayManager) return { ok: false, error: 'RELAY_NOT_INITIALIZED' };
+    const cfg = queryOne('SELECT * FROM clinic_config WHERE id = 1');
+    const pushed = await electronRelayManager.pushSnapshot(
+      sanitizePublicConfig(cfg || {}),
+      sanitizeQueueForPublic(getQueueState()),
+      { force: true }
+    );
+    return {
+      ...electronRelayManager.getPublicSummary(),
+      ok: pushed.ok,
+      error: pushed.error || '',
     };
   });
 
@@ -1872,6 +2103,10 @@ function startElectronLanServer() {
           if (tvWindow && !tvWindow.isDestroyed()) {
             tvWindow.webContents.send('clinic:queueUpdated', publicState);
           }
+          if (electronRelayManager) {
+            const cfg = queryOne('SELECT * FROM clinic_config WHERE id = 1');
+            void electronRelayManager.pushSnapshot(sanitizePublicConfig(cfg || {}), publicState);
+          }
         } finally {
           suppressLanEmit = false;
         }
@@ -1884,6 +2119,9 @@ function startElectronLanServer() {
           }
           if (tvWindow && !tvWindow.isDestroyed()) {
             tvWindow.webContents.send('clinic:configUpdated', publicCfg);
+          }
+          if (electronRelayManager) {
+            void electronRelayManager.pushSnapshot(publicCfg, sanitizeQueueForPublic(getQueueState()));
           }
         } finally {
           suppressLanEmit = false;
@@ -2021,6 +2259,10 @@ app.whenReady().then(async () => {
   registerIpcHandlers();
   startElectronLanServer();
   createMainWindow();
+  const tvPrefs = loadTvPrefs();
+  if (tvPrefs.autoOpen) {
+    openOrFocusTvWindow({ focus: false });
+  }
 });
 
 app.on('window-all-closed', () => {

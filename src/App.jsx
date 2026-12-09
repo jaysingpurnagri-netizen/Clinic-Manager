@@ -18,6 +18,8 @@ import {
 } from 'lucide-react';
 import { translations } from './i18n/translations';
 import { getClinicAPI } from './utils/clinicBridge';
+import { isExplicitTvRoute, isTvAutoSetupQuery } from './utils/clinicLogic';
+import { isTvDevicePinned, setTvDevicePinned } from './utils/networkSyncClient';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { ConnectedDevicesButton, ConnectedDevicesModal } from './components/ConnectedDevicesModal';
 import SetupWizard from './pages/SetupWizard';
@@ -51,14 +53,24 @@ export default function App() {
   const [showDevices, setShowDevices] = useState(false);
   const [toast, setToast] = useState(null);
   const [dismissedInstallPage, setDismissedInstallPage] = useState(false);
+  const [tvPinned, setTvPinned] = useState(() => !api?.isElectron && isTvDevicePinned());
 
+  const pathname = typeof window !== 'undefined' ? window.location.pathname : '/';
+  const searchStr = typeof window !== 'undefined' ? window.location.search : '';
   const searchParams =
-    typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : new URLSearchParams();
-  const isTvMode = searchParams.get('tv') === '1';
+    typeof window !== 'undefined' ? new URLSearchParams(searchStr) : new URLSearchParams();
+  const isExplicitTv = isExplicitTvRoute(pathname, searchStr);
+  const isAutoTvSetup = !api?.isElectron && isTvAutoSetupQuery(pathname, searchStr);
   const liveTokenParam = searchParams.get('token');
+  const mirrorParam = searchParams.get('mirror');
   const setupParam = searchParams.get('setup') === '1';
   const demoParam = searchParams.get('demo') === '1';
+  const [mirrorUpdatedAt, setMirrorUpdatedAt] = useState(null);
+  const [mirrorError, setMirrorError] = useState(false);
   const isInstallMode = searchParams.get('install') === '1' && !dismissedInstallPage;
+  const isTvMode =
+    isExplicitTv ||
+    (!api?.isElectron && !liveTokenParam && !setupParam && !isInstallMode && !demoParam && tvPinned);
 
   const t = translations[lang] || translations.en;
 
@@ -80,14 +92,30 @@ export default function App() {
 
   const refreshQueue = useCallback(async () => {
     try {
+      if (liveTokenParam && mirrorParam && typeof api.getPublicMirror === 'function') {
+        const mirrorRes = await api.getPublicMirror(mirrorParam);
+        if (mirrorRes?.ok) {
+          if (mirrorRes.config) setConfig(mirrorRes.config);
+          if (mirrorRes.queueState) setQueueState(mirrorRes.queueState);
+          setMirrorUpdatedAt(mirrorRes.updatedAt || Date.now());
+          setMirrorError(false);
+        } else {
+          setMirrorError(true);
+        }
+        return;
+      }
       const state = await api.getQueueState();
       if (state && !state.error) {
         setQueueState(state);
       }
+      if (liveTokenParam && !api?.isElectron) {
+        const lastBoot = api.getLastBootstrap?.();
+        if (lastBoot?.config) setConfig(lastBoot.config);
+      }
     } catch {
       // ignore transient network errors during background poll
     }
-  }, [api]);
+  }, [api, liveTokenParam, mirrorParam]);
 
   const defaultTabForRole = useCallback((role) => {
     if (role === 'DOCTOR') return 'consult';
@@ -97,6 +125,19 @@ export default function App() {
 
   const refreshBootstrapAndData = useCallback(
     async ({ restoreSession = false } = {}) => {
+      if (liveTokenParam && mirrorParam && typeof api.getPublicMirror === 'function') {
+        const mirrorRes = await api.getPublicMirror(mirrorParam).catch(() => null);
+        if (mirrorRes?.ok) {
+          setConfig(mirrorRes.config || null);
+          setQueueState(mirrorRes.queueState || null);
+          setMirrorUpdatedAt(mirrorRes.updatedAt || Date.now());
+          setMirrorError(false);
+          return { boot: null, cfg: mirrorRes.config || null, restoredUser: null };
+        }
+        setMirrorError(true);
+        return { boot: null, cfg: null, restoredUser: null };
+      }
+
       const boot = await api.getBootstrapState?.().catch(() => null);
       if (boot && !boot.error) setBootstrap(boot);
 
@@ -119,7 +160,7 @@ export default function App() {
       if (netInfo?.devices) setDeviceSummary(netInfo.devices);
       return { boot, cfg, restoredUser };
     },
-    [api]
+    [api, liveTokenParam, mirrorParam]
   );
 
   const handleSignOut = useCallback(async () => {
@@ -147,11 +188,38 @@ export default function App() {
     [api, refreshBootstrapAndData, showToast, t]
   );
 
+  const handleToggleTvPinned = useCallback(() => {
+    const next = !tvPinned;
+    setTvDevicePinned(next);
+    setTvPinned(next);
+    showToast(next ? t.tvAutoSetupSavedToast : t.tvAutoSetupOffToast, 'info');
+  }, [tvPinned, showToast, t]);
+
+  const handleExitTvMode = useCallback(() => {
+    setTvDevicePinned(false);
+    setTvPinned(false);
+    if (typeof window !== 'undefined') {
+      window.history.replaceState({}, '', '/');
+    }
+    refreshBootstrapAndData({ restoreSession: true });
+  }, [refreshBootstrapAndData]);
+
+  useEffect(() => {
+    if (!isAutoTvSetup) return;
+    setTvDevicePinned(true);
+    setTvPinned(true);
+    if (typeof window !== 'undefined') {
+      const cleanPath = window.location.pathname.replace(/\/+$/, '').toLowerCase() === '/tv' ? '/tv' : '/?tv=1';
+      window.history.replaceState({}, '', cleanPath);
+    }
+    showToast(t.tvAutoSetupSavedToast, 'success');
+  }, [isAutoTvSetup, showToast, t.tvAutoSetupSavedToast]);
+
   useEffect(() => {
     let mounted = true;
     (async () => {
       try {
-        let { boot, cfg, restoredUser } = await refreshBootstrapAndData({ restoreSession: true });
+        let { boot, cfg, restoredUser } = await refreshBootstrapAndData({ restoreSession: !isTvMode });
         if (!mounted) return;
         if (
           demoParam &&
@@ -188,12 +256,17 @@ export default function App() {
       }
     })();
 
-    const unsubQueue = api.onQueueUpdated?.((state) => {
-      if (mounted) setQueueState(state);
-    });
-    const unsubConfig = api.onConfigUpdated?.((cfg) => {
-      if (mounted) setConfig(cfg);
-    });
+    const isMirrorMode = Boolean(liveTokenParam && mirrorParam);
+    const unsubQueue = isMirrorMode
+      ? undefined
+      : api.onQueueUpdated?.((state) => {
+          if (mounted) setQueueState(state);
+        });
+    const unsubConfig = isMirrorMode
+      ? undefined
+      : api.onConfigUpdated?.((cfg) => {
+          if (mounted) setConfig(cfg);
+        });
     const unsubDevices = api.onDevicesUpdated?.((summary) => {
       if (mounted && summary) setDeviceSummary(summary);
     });
@@ -209,7 +282,7 @@ export default function App() {
       unsubDevices?.();
       unsubUnauthorized?.();
     };
-  }, [api, isTvMode, liveTokenParam, setupParam, demoParam, isInstallMode, refreshBootstrapAndData, defaultTabForRole]);
+  }, [api, isTvMode, liveTokenParam, mirrorParam, setupParam, demoParam, isInstallMode, refreshBootstrapAndData, defaultTabForRole]);
 
   const toggleLang = () => setLang((prev) => (prev === 'en' ? 'mr' : 'en'));
   const toggleDark = () => setDarkMode((prev) => !prev);
@@ -222,19 +295,26 @@ export default function App() {
     );
   }
 
-  // Dedicated TV Token Display Window (?tv=1)
+  // Dedicated TV Token Display Window (?tv=1, /tv, or pinned TV)
   if (isTvMode) {
     return (
-      <TokenBoard
-        lang={lang}
-        onToggleLang={toggleLang}
-        darkMode={darkMode}
-        onToggleDark={toggleDark}
-        config={config}
-        api={api}
-        queueState={queueState}
-        onRefreshQueue={refreshQueue}
-      />
+      <>
+        <TokenBoard
+          lang={lang}
+          onToggleLang={toggleLang}
+          darkMode={darkMode}
+          onToggleDark={toggleDark}
+          config={config}
+          api={api}
+          queueState={queueState}
+          onRefreshQueue={refreshQueue}
+          tvPinned={tvPinned}
+          onToggleTvPinned={handleToggleTvPinned}
+          onExitTvMode={handleExitTvMode}
+          showToast={showToast}
+        />
+        {toast && <ToastBanner toast={toast} />}
+      </>
     );
   }
 
@@ -260,7 +340,7 @@ export default function App() {
     );
   }
 
-  // Patient Live Token Status View (?token=...)
+  // Patient Live Token Status View (?token=... or ?mirror=...&token=...)
   if (liveTokenParam) {
     return (
       <PatientLive
@@ -270,6 +350,9 @@ export default function App() {
         api={api}
         queueState={queueState}
         tokenNumber={liveTokenParam}
+        mirrorId={mirrorParam}
+        mirrorUpdatedAt={mirrorUpdatedAt}
+        mirrorError={mirrorError}
         onRefreshQueue={refreshQueue}
       />
     );

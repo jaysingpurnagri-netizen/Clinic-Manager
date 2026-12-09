@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
+const path = require('path');
 const express = require('express');
 const { WebSocketServer } = require('ws');
 const {
@@ -343,6 +344,168 @@ function sanitizePublicConfig(cfg) {
 
 function sha256Hex(val) {
   return crypto.createHash('sha256').update(String(val || '')).digest('hex');
+}
+
+function normalizeRelayOrigin(rawUrl) {
+  const str = String(rawUrl || '').trim();
+  if (!str) return '';
+  try {
+    const parsed = new URL(str);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+    if (parsed.username || parsed.password) return '';
+    return parsed.origin;
+  } catch {
+    return '';
+  }
+}
+
+function createRelayPrefsManager(getDataDirFn) {
+  let cached = null;
+  let lastPushAt = 0;
+  let lastError = '';
+  let pushInFlight = false;
+  let pendingSnapshot = null;
+
+  const getPath = () => {
+    const dir = typeof getDataDirFn === 'function' ? getDataDirFn() : '';
+    return dir ? path.join(dir, 'clinic-relay-prefs.json') : '';
+  };
+
+  const load = () => {
+    if (cached) return cached;
+    const defaults = {
+      enabled: false,
+      relayUrl: '',
+      mirrorId: crypto.randomBytes(8).toString('hex').toUpperCase(),
+      mirrorSecret: crypto.randomBytes(24).toString('hex'),
+    };
+    try {
+      const p = getPath();
+      if (p && fs.existsSync(p)) {
+        const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+        const next = {
+          enabled: Boolean(parsed?.enabled),
+          relayUrl: normalizeRelayOrigin(parsed?.relayUrl || ''),
+          mirrorId: /^[A-Z0-9_-]{12,32}$/i.test(String(parsed?.mirrorId || ''))
+            ? String(parsed.mirrorId).toUpperCase()
+            : defaults.mirrorId,
+          mirrorSecret:
+            typeof parsed?.mirrorSecret === 'string' && parsed.mirrorSecret.length >= 24
+              ? parsed.mirrorSecret
+              : defaults.mirrorSecret,
+        };
+        cached = next;
+        return cached;
+      }
+    } catch {
+      // fall back to fresh defaults
+    }
+    cached = defaults;
+    return cached;
+  };
+
+  const save = (patch = {}) => {
+    const current = load();
+    const next = { ...current };
+    if (typeof patch.enabled === 'boolean') next.enabled = patch.enabled;
+    if (patch.relayUrl !== undefined) {
+      const clean = normalizeRelayOrigin(patch.relayUrl);
+      if (String(patch.relayUrl || '').trim() && !clean) {
+        return { ok: false, error: 'INVALID_RELAY_URL' };
+      }
+      next.relayUrl = clean;
+    }
+    if (patch.rotateMirror === true) {
+      next.mirrorId = crypto.randomBytes(8).toString('hex').toUpperCase();
+      next.mirrorSecret = crypto.randomBytes(24).toString('hex');
+    }
+    cached = next;
+    try {
+      const p = getPath();
+      if (p) {
+        fs.mkdirSync(path.dirname(p), { recursive: true });
+        fs.writeFileSync(p, JSON.stringify(next, null, 2), { mode: 0o600 });
+      }
+    } catch {
+      // ignore disk write error
+    }
+    return {
+      ok: true,
+      enabled: next.enabled,
+      relayUrl: next.relayUrl,
+      mirrorId: next.mirrorId,
+      lastPushAt,
+      lastError,
+    };
+  };
+
+  const getPublicSummary = () => {
+    const cur = load();
+    return {
+      ok: true,
+      enabled: Boolean(cur.enabled),
+      relayUrl: cur.relayUrl || '',
+      mirrorId: cur.mirrorId,
+      lastPushAt,
+      lastError,
+    };
+  };
+
+  const pushSnapshot = async (rawConfig, rawQueueState, { force = false } = {}) => {
+    const cur = load();
+    if ((!cur.enabled && !force) || !cur.relayUrl) {
+      return { ok: false, error: 'RELAY_NOT_CONFIGURED' };
+    }
+    if (typeof fetch !== 'function') {
+      lastError = 'FETCH_UNAVAILABLE';
+      return { ok: false, error: 'FETCH_UNAVAILABLE' };
+    }
+    const sanitized = {
+      mirrorId: cur.mirrorId,
+      mirrorSecret: cur.mirrorSecret,
+      config: sanitizePublicConfig(rawConfig || {}),
+      queueState: sanitizeQueueForPublic(rawQueueState || {}),
+    };
+    if (pushInFlight && !force) {
+      pendingSnapshot = sanitized;
+      return { ok: true, queued: true };
+    }
+    pushInFlight = true;
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      try {
+        const res = await fetch(`${cur.relayUrl}/api/public/mirror/push`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(sanitized),
+          signal: controller.signal,
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data?.ok) {
+          lastError = data?.error || `HTTP_${res.status}`;
+          return { ok: false, error: lastError };
+        }
+        lastPushAt = Date.now();
+        lastError = '';
+        return { ok: true, mirrorId: cur.mirrorId, updatedAt: lastPushAt };
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch (err) {
+      lastError = err?.message || 'NETWORK_ERROR';
+      return { ok: false, error: lastError };
+    } finally {
+      pushInFlight = false;
+      if (pendingSnapshot) {
+        const nextSnap = pendingSnapshot;
+        pendingSnapshot = null;
+        void pushSnapshot(nextSnap.config, nextSnap.queueState);
+      }
+    }
+  };
+
+  return { load, save, getPublicSummary, pushSnapshot };
 }
 
 function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
@@ -771,6 +934,8 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     return { ...safeCfg, ...info };
   }
 
+  const relayManager = createRelayPrefsManager(() => (typeof getDataInfo === 'function' ? getDataInfo()?.data_dir : ''));
+
   function emitQueueUpdated(extraAnnounce = null) {
     const fullState = getQueueState();
     const publicState = sanitizeQueueForPublic(fullState);
@@ -799,6 +964,9 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
       });
     }
     options.onQueueChanged?.(fullState, publicState);
+    if (!isElectron) {
+      void relayManager.pushSnapshot(getConfig(false), publicState);
+    }
     return fullState;
   }
 
@@ -820,6 +988,9 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
       }
     }
     options.onConfigChanged?.(staffCfg, publicCfg);
+    if (!isElectron) {
+      void relayManager.pushSnapshot(publicCfg, sanitizeQueueForPublic(getQueueState()));
+    }
     return staffCfg;
   }
 
@@ -1138,6 +1309,119 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
       tvToken: signTvDisplayToken(),
       config,
       queueState,
+    });
+  });
+
+  function ensurePublicMirrorTable() {
+    execSql(`
+      CREATE TABLE IF NOT EXISTS public_queue_mirrors (
+        mirror_id TEXT PRIMARY KEY,
+        secret_hash TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      )
+    `);
+  }
+
+  // Token-only mobile-data queue relay (allows off-Wi-Fi patient tracking with zero PHI)
+  app.post('/api/public/mirror/push', (req, res) => {
+    const mirrorId = String(req.body?.mirrorId || '').trim().toUpperCase();
+    const mirrorSecret = String(req.body?.mirrorSecret || '').trim();
+    if (!/^[A-Z0-9_-]{12,32}$/.test(mirrorId) || mirrorSecret.length < 24) {
+      return res.status(400).json({ ok: false, error: 'INVALID_MIRROR_CREDENTIALS' });
+    }
+    ensurePublicMirrorTable();
+    const secretHash = sha256Hex(mirrorSecret);
+    const existing = queryOne('SELECT secret_hash FROM public_queue_mirrors WHERE mirror_id = ?', [mirrorId]);
+    if (existing) {
+      const expected = Buffer.from(String(existing.secret_hash || ''), 'hex');
+      const actual = Buffer.from(secretHash, 'hex');
+      if (expected.length !== actual.length || !crypto.timingSafeEqual(expected, actual)) {
+        return res.status(403).json({ ok: false, error: 'INVALID_MIRROR_SECRET' });
+      }
+    }
+
+    const safeConfig = sanitizePublicConfig(req.body?.config || {}) || {};
+    const safeQueue = sanitizeQueueForPublic(req.body?.queueState || {}) || {
+      date: getTodayIsoDate(),
+      entries: [],
+      nowServing: null,
+      waitingList: [],
+      completedCount: 0,
+      skippedCount: 0,
+      avgConsultMins: Number(safeConfig.avg_consult_mins) || 10,
+    };
+    const now = Date.now();
+    const payloadJson = JSON.stringify({ config: safeConfig, queueState: safeQueue });
+    if (payloadJson.length > 2 * 1024 * 1024) {
+      return res.status(413).json({ ok: false, error: 'PAYLOAD_TOO_LARGE' });
+    }
+
+    execSql(
+      `INSERT INTO public_queue_mirrors (mirror_id, secret_hash, payload_json, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(mirror_id) DO UPDATE SET
+         payload_json = excluded.payload_json,
+         updated_at = excluded.updated_at`,
+      [mirrorId, secretHash, payloadJson, now]
+    );
+    // Prune stale mirrors older than 14 days
+    execSql('DELETE FROM public_queue_mirrors WHERE updated_at < ?', [now - 14 * 24 * 60 * 60 * 1000]);
+    return res.json({ ok: true, mirrorId, updatedAt: now });
+  });
+
+  app.get('/api/public/mirror/:mirrorId', (req, res) => {
+    const mirrorId = String(req.params.mirrorId || '').trim().toUpperCase();
+    if (!/^[A-Z0-9_-]{12,32}$/.test(mirrorId)) {
+      return res.status(400).json({ ok: false, error: 'INVALID_MIRROR_ID' });
+    }
+    ensurePublicMirrorTable();
+    const row = queryOne('SELECT payload_json, updated_at FROM public_queue_mirrors WHERE mirror_id = ?', [mirrorId]);
+    if (!row) {
+      return res.status(404).json({ ok: false, error: 'MIRROR_NOT_FOUND' });
+    }
+    let parsed = {};
+    try {
+      parsed = JSON.parse(row.payload_json || '{}');
+    } catch {
+      parsed = {};
+    }
+    return res.json({
+      ok: true,
+      mirrorId,
+      config: sanitizePublicConfig(parsed.config || {}),
+      queueState: sanitizeQueueForPublic(parsed.queueState || {}),
+      updatedAt: Number(row.updated_at) || Date.now(),
+    });
+  });
+
+  app.get('/api/relay-prefs', requireStaff(['OWNER', 'RECEPTION', 'DOCTOR', 'PHARMACY']), (_req, res) => {
+    return res.json(relayManager.getPublicSummary());
+  });
+
+  app.post('/api/relay-prefs', requireStaff(['OWNER', 'RECEPTION']), async (req, res) => {
+    const saved = relayManager.save({
+      enabled: typeof req.body?.enabled === 'boolean' ? req.body.enabled : undefined,
+      relayUrl: req.body?.relayUrl,
+      rotateMirror: req.body?.rotateMirror === true,
+    });
+    if (!saved.ok) {
+      return res.status(400).json(saved);
+    }
+    if (saved.enabled && saved.relayUrl) {
+      await relayManager.pushSnapshot(getConfig(false), sanitizeQueueForPublic(getQueueState()));
+    }
+    return res.json(relayManager.getPublicSummary());
+  });
+
+  app.post('/api/relay-prefs/test', requireStaff(['OWNER', 'RECEPTION']), async (_req, res) => {
+    const pushed = await relayManager.pushSnapshot(getConfig(false), sanitizeQueueForPublic(getQueueState()), {
+      force: true,
+    });
+    return res.status(pushed.ok ? 200 : 400).json({
+      ...relayManager.getPublicSummary(),
+      testOk: Boolean(pushed.ok),
+      testError: pushed.error || '',
     });
   });
 
@@ -1749,7 +2033,7 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     const queueId = Number(req.body?.queueId);
     if (!Number.isInteger(queueId) || queueId <= 0) return res.status(400).json({ ok: false, error: 'INVALID_ID' });
     const today = getTodayIsoDate();
-    adapter.runInTransaction(() => {
+    const selected = adapter.runInTransaction(() => {
       const active = queryAll("SELECT id FROM queue_tokens WHERE visit_date = ? AND status = 'SERVING'", [today]);
       for (const row of active) {
         if (row.id !== queueId) {
@@ -1757,8 +2041,11 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
         }
       }
       execSql("UPDATE queue_tokens SET status = 'SERVING', called_at = CURRENT_TIMESTAMP WHERE id = ? AND status != 'BILLED'", [queueId]);
+      return queryOne('SELECT id, token_number FROM queue_tokens WHERE id = ?', [queueId]);
     });
-    return res.json(emitQueueUpdated());
+    return res.json(
+      emitQueueUpdated(selected ? { id: selected.id, token_number: selected.token_number } : null)
+    );
   });
 
   app.get('/api/patients/:patientId/visits', requireStaff(['OWNER', 'RECEPTION', 'DOCTOR']), (req, res) => {
@@ -2521,6 +2808,7 @@ module.exports = {
   attachClinicSyncServer,
   buildCsvWithBom,
   buildCspHeader,
+  createRelayPrefsManager,
   ensureInstallationCode,
   ensureRxHeaderColumns,
   escapeCsvCell,
@@ -2537,6 +2825,7 @@ module.exports = {
   logSecurityEvent,
   migrateStaffPins,
   normalizeInstallationCode,
+  normalizeRelayOrigin,
   sanitizeLogoDataUrl,
   sanitizePublicConfig,
   sanitizeQueueForPublic,
