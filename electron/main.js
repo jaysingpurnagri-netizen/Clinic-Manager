@@ -232,29 +232,34 @@ function openOrFocusTvWindow({ focus = true } = {}) {
   return { ok: true };
 }
 
+function isWritableDirectory(dirPath) {
+  try {
+    fs.mkdirSync(dirPath, { recursive: true });
+    const probe = path.join(dirPath, `.write-test-${process.pid}-${Date.now()}`);
+    fs.writeFileSync(probe, '');
+    fs.unlinkSync(probe);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function resolveDataDir() {
   if (process.platform === 'win32') {
     const legacyDir = 'C:\\ClinicManager';
-    // Preserve existing legacy clinic installations untouched
-    if (fs.existsSync(path.join(legacyDir, 'clinic.db'))) {
-      try {
-        fs.mkdirSync(legacyDir, { recursive: true });
-        return legacyDir;
-      } catch {
-        // fallback below if non-writable
-      }
+    // Preserve existing legacy clinic installations untouched when writable
+    if (fs.existsSync(path.join(legacyDir, 'clinic.db')) && isWritableDirectory(legacyDir)) {
+      return legacyDir;
     }
     const programDataBase = process.env.PROGRAMDATA
       ? path.join(process.env.PROGRAMDATA, 'ClinicManager')
       : path.join(app.getPath('userData'), 'ClinicManager');
-    try {
-      fs.mkdirSync(programDataBase, { recursive: true });
+    if (isWritableDirectory(programDataBase)) {
       return programDataBase;
-    } catch {
-      const fallback = path.join(app.getPath('userData'), 'ClinicManager');
-      fs.mkdirSync(fallback, { recursive: true });
-      return fallback;
     }
+    const fallback = path.join(app.getPath('userData'), 'ClinicManager');
+    fs.mkdirSync(fallback, { recursive: true });
+    return fallback;
   }
   const fallback = path.join(app.getPath('userData'), 'ClinicManager');
   fs.mkdirSync(fallback, { recursive: true });
@@ -2216,18 +2221,20 @@ function createMainWindow() {
     },
   });
 
+  const distIndex = path.join(__dirname, '..', 'dist', 'index.html');
   if (isDev) {
     const devUrl = process.env.CLINIC_DEV_URL || 'http://localhost:3000';
     mainWindow.webContents.on('did-fail-load', (_event, _errorCode, _errorDesc, validatedURL) => {
       if (!mainWindow || mainWindow.isDestroyed() || !validatedURL.startsWith(devUrl)) return;
-      const distIndex = path.join(__dirname, '..', 'dist', 'index.html');
       if (fs.existsSync(distIndex)) {
         mainWindow.loadFile(distIndex);
       }
     });
     mainWindow.loadURL(devUrl);
+  } else if (fs.existsSync(distIndex)) {
+    mainWindow.loadFile(distIndex);
   } else {
-    mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
+    throw new Error(`MISSING_FRONTEND_BUNDLE:${distIndex}`);
   }
 
   mainWindow.on('closed', () => {
@@ -2296,17 +2303,49 @@ function handleCliOwnerPinReset() {
   }
 }
 
-app.whenReady().then(async () => {
-  await initDatabase();
-  handleCliOwnerPinReset();
-  registerIpcHandlers();
-  startElectronLanServer();
-  createMainWindow();
-  const tvPrefs = loadTvPrefs();
-  if (tvPrefs.autoOpen) {
-    openOrFocusTvWindow({ focus: false });
-  }
-});
+const gotSingleInstanceLock =
+  typeof app.requestSingleInstanceLock === 'function' ? app.requestSingleInstanceLock() : true;
+
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
+  });
+
+  app.whenReady()
+    .then(async () => {
+      await initDatabase();
+      handleCliOwnerPinReset();
+      registerIpcHandlers();
+      try {
+        startElectronLanServer();
+      } catch (lanErr) {
+        console.warn('[Clinic Manager] LAN sync server warning:', lanErr?.message || lanErr);
+      }
+      createMainWindow();
+      const tvPrefs = loadTvPrefs();
+      if (tvPrefs.autoOpen) {
+        openOrFocusTvWindow({ focus: false });
+      }
+    })
+    .catch((err) => {
+      const detail = err?.stack || err?.message || String(err);
+      console.error('[Clinic Manager] Startup error:', detail);
+      try {
+        dialog.showErrorBox(
+          'Clinic Manager — Startup Error',
+          `Clinic Manager could not start cleanly.\n\n${err?.message || err}`
+        );
+      } catch {
+        // ignore if dialog cannot open
+      }
+      app.exit(1);
+    });
+}
 
 app.on('window-all-closed', () => {
   if (lanHttpServer) {

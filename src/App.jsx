@@ -251,6 +251,8 @@ export default function App() {
         if (shouldOpenSetup) {
           setShowSetup(true);
         }
+      } catch {
+        // Keep app responsive even if initial bootstrap check fails transiently
       } finally {
         if (mounted) setLoading(false);
       }
