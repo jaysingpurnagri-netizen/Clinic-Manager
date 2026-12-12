@@ -15,6 +15,7 @@ import {
   filterGlobalSearchResults,
   flattenGlobalSearchItems,
   formatInstallationCode,
+  formatInstallationCodeInput,
   formatTvAnnouncementText,
   generateInstallationCode,
   getGlobalSearchPermissions,
@@ -46,6 +47,7 @@ import {
   formatTvAnnouncementPhoneticMarathi,
   selectBestSpeechVoice,
   buildTvSpeechSteps,
+  classifyServerProbeResponse,
 } from './clinicLogic';
 import { translations } from '../i18n/translations.js';
 
@@ -774,8 +776,62 @@ test('buildTvSpeechSteps handles auto, single language, both languages, and phon
   assert.equal(mrPhoneticSteps[0].text, formatTvAnnouncementPhoneticMarathi(9));
 });
 
+test('classifyServerProbeResponse distinguishes live backend, static host, transient cold-start retry, and sticky server state', () => {
+  assert.equal(
+    classifyServerProbeResponse({ status: 200, contentType: 'application/json; charset=utf-8' }),
+    'server'
+  );
+  assert.equal(
+    classifyServerProbeResponse({ status: 404, contentType: 'text/html' }),
+    'static_host'
+  );
+  assert.equal(
+    classifyServerProbeResponse({ status: 200, contentType: 'text/html; charset=utf-8' }),
+    'static_host'
+  );
+  assert.equal(
+    classifyServerProbeResponse({ status: 503, contentType: 'text/plain' }),
+    'retry'
+  );
+  assert.equal(
+    classifyServerProbeResponse({ networkError: true }),
+    'retry'
+  );
+  assert.equal(
+    classifyServerProbeResponse({ networkError: true, previouslyReachable: true }),
+    'server'
+  );
+});
 
+test('formatInstallationCodeInput groups 16 alphanumeric characters cleanly and translations stay in parity', () => {
+  assert.equal(formatInstallationCodeInput('ab12 cd34-ef56 gh78!!zz'), 'AB12-CD34-EF56-GH78');
+  assert.equal(formatInstallationCodeInput('ab12c'), 'AB12-C');
+  assert.equal(formatInstallationCodeInput('---'), '');
 
+  const enKeys = Object.keys(translations.en).sort();
+  const mrKeys = Object.keys(translations.mr).sort();
+  assert.deepEqual(enKeys, mrKeys);
 
-
-
+  const recoveryKeys = [
+    'forgotOwnerPinBtn',
+    'forgotOwnerPinTitle',
+    'forgotOwnerPinDesc',
+    'forgotOwnerPinSafeNote',
+    'recoveryInstallCodeLabel',
+    'recoveryInstallCodePlaceholder',
+    'recoveryNewPinLabel',
+    'recoveryConfirmPinLabel',
+    'recoveryResetBtn',
+    'recoveryResettingBtn',
+    'recoveryInvalidCodeFormatError',
+    'recoveryInvalidCodeError',
+    'ownerPinRecoveredToast',
+  ];
+  for (const key of recoveryKeys) {
+    const enVal = String((translations.en as Record<string, string>)[key] || '');
+    const mrVal = String((translations.mr as Record<string, string>)[key] || '');
+    assert.ok(enVal.length > 0, `Missing en.${key}`);
+    assert.ok(mrVal.length > 0, `Missing mr.${key}`);
+    assert.equal(/[\u0900-\u097F]/.test(enVal), false, `Devanagari leaked into en.${key}`);
+  }
+});

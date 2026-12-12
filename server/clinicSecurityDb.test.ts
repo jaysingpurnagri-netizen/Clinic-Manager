@@ -1048,4 +1048,160 @@ test('Public queue mirror relay enforces secret ownership and strips patient PHI
   assert.equal(hijackResp.status, 403);
 });
 
+test('Owner PIN recovery verifies 16-char installation code, revokes sessions, writes backup, and enforces lockout', async (t) => {
+  const SQL = await getSqlEngine();
+  const dir = makeTempDir(t, 'clinic-owner-recover-');
+  const ctx = createMemAdapter(SQL, dir, 'clinic.db', true);
+
+  const app = express();
+  app.use(express.json({ limit: '1mb' }));
+  const httpServer = http.createServer(app);
+  t.after(async () => {
+    await new Promise<void>((resolve) => {
+      httpServer.closeAllConnections?.();
+      httpServer.close(() => resolve());
+    });
+  });
+
+  lan.attachClinicSyncServer(
+    app,
+    httpServer,
+    {
+      queryAll: (sql: string, params?: any[]) => ctx.adapter.queryAll(sql, params),
+      queryOne: (sql: string, params?: any[]) => ctx.adapter.queryOne(sql, params),
+      execSql: (sql: string, params?: any[]) => ctx.adapter.execSql(sql, params),
+      runInTransaction: (fn: () => any) => ctx.adapter.runInTransaction(fn),
+      exportDbBytes: () => Buffer.from(ctx.getDb().export()),
+      exportEncryptedBackupBytes: (pass?: string) => ctx.adapter.exportEncryptedBackupBytes(pass),
+      restoreFromBuffer: (buf: Buffer, pass?: string) => ctx.adapter.restoreFromBuffer(SQL, buf, pass),
+      replaceDbBytes: () => {},
+      getDataInfo: () => ({ mode: 'production', dbPath: ctx.dbPath, data_dir: dir }),
+      port: 0,
+      isElectron: false,
+    },
+    {
+      sessionSecret: ctx.keystore!.sessionSecret,
+      isProduction: true,
+      isHostedPreview: true,
+      getAppMode: () => 'production',
+      switchAppMode: async () => ({ ok: true, mode: 'production' }),
+    }
+  );
+
+  await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', () => resolve()));
+  const addr = httpServer.address() as any;
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  // Setup clinic and capture 16-char installation code from authenticated /api/config
+  const setupRes = await fetch(`${baseUrl}/api/auth/setup`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'ClinicManagerSPA' },
+    body: JSON.stringify({
+      clinic_name_en: 'Recovery Test Clinic',
+      doctor_name_en: 'Dr. Test',
+      owner_name: 'Owner Test',
+      owner_pin: '592841',
+    }),
+  });
+  assert.equal(setupRes.status, 200);
+  const setupJson = await setupRes.json();
+  const oldOwnerToken = setupJson.token;
+  assert.ok(oldOwnerToken);
+
+  const publicBoot = await fetch(`${baseUrl}/api/public/bootstrap`).then((r) => r.json());
+  assert.equal(publicBoot.config.installation_code, undefined);
+
+  const ownerConfig = await fetch(`${baseUrl}/api/config`, {
+    headers: { Authorization: `Bearer ${oldOwnerToken}` },
+  }).then((r) => r.json());
+  const installCode = String(ownerConfig.installation_code || '');
+  assert.match(installCode, /^[A-Z0-9]{16}$/);
+
+  // Seed another staff role so duplicate-PIN check is verified
+  ctx.adapter.execSql(
+    "INSERT INTO staff (name, role, pin, pin_algo, must_change_pin) VALUES ('Reception', 'RECEPTION', ?, 'scrypt_v2', 0)",
+    [sec.hashPin('739184')]
+  );
+
+  // Wrong 16-char code fails with 401
+  const badCodeRes = await fetch(`${baseUrl}/api/auth/recover-owner-pin`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'ClinicManagerSPA' },
+    body: JSON.stringify({ installationCode: 'AAAA-BBBB-CCCC-DDDD', newPin: '648293' }),
+  });
+  assert.equal(badCodeRes.status, 401);
+  assert.equal((await badCodeRes.json()).error, 'INVALID_INSTALLATION_CODE');
+
+  // Trivial PIN rejected even with valid 16-char code
+  const trivialRes = await fetch(`${baseUrl}/api/auth/recover-owner-pin`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'ClinicManagerSPA' },
+    body: JSON.stringify({ installationCode: installCode, newPin: '123456' }),
+  });
+  assert.equal(trivialRes.status, 400);
+  assert.equal((await trivialRes.json()).error, 'PIN_TOO_TRIVIAL');
+
+  // Duplicate PIN with another staff role rejected with 409
+  const dupRes = await fetch(`${baseUrl}/api/auth/recover-owner-pin`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'ClinicManagerSPA' },
+    body: JSON.stringify({ installationCode: installCode, newPin: '739184' }),
+  });
+  assert.equal(dupRes.status, 409);
+  assert.equal((await dupRes.json()).error, 'DUPLICATE_PIN');
+
+  // Valid formatted/lowercase 16-char installation code succeeds, writes pre-reset backup, and revokes old session
+  const formattedCode = `${installCode.slice(0, 4)}-${installCode.slice(4, 8)}-${installCode.slice(8, 12)}-${installCode.slice(12, 16)}`.toLowerCase();
+  const okRes = await fetch(`${baseUrl}/api/auth/recover-owner-pin`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'ClinicManagerSPA' },
+    body: JSON.stringify({ installationCode: formattedCode, newPin: '648293' }),
+  });
+  assert.equal(okRes.status, 200);
+  assert.equal((await okRes.json()).ok, true);
+
+  const backups = fs.readdirSync(path.join(dir, 'backups')).filter((f) => f.startsWith('pre-pin-reset-') && f.endsWith('.clinicbak'));
+  assert.ok(backups.length >= 1);
+
+  // Old owner session token is revoked
+  const oldSessionCheck = await fetch(`${baseUrl}/api/auth/session`, {
+    headers: { Authorization: `Bearer ${oldOwnerToken}` },
+  }).then((r) => r.json());
+  assert.equal(oldSessionCheck.authenticated, false);
+
+  // Old PIN rejected, new PIN signs in immediately
+  const oldLoginRes = await fetch(`${baseUrl}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pin: '592841' }),
+  });
+  assert.equal(oldLoginRes.status, 401);
+
+  const newLoginRes = await fetch(`${baseUrl}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pin: '648293' }),
+  });
+  assert.equal(newLoginRes.status, 200);
+  const newLoginJson = await newLoginRes.json();
+  assert.equal(newLoginJson.ok, true);
+  assert.equal(newLoginJson.user.role, 'OWNER');
+
+  // Repeated invalid installation code attempts trigger lockout (429 RATE_LIMITED)
+  let gotLocked = false;
+  for (let i = 0; i < 6; i += 1) {
+    const attempt = await fetch(`${baseUrl}/api/auth/recover-owner-pin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'ClinicManagerSPA' },
+      body: JSON.stringify({ installationCode: 'ZZZZ-YYYY-XXXX-WWWW', newPin: '951753' }),
+    });
+    if (attempt.status === 429) {
+      gotLocked = true;
+      break;
+    }
+  }
+  assert.equal(gotLocked, true);
+});
+
+
 

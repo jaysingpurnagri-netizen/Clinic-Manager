@@ -8,6 +8,8 @@ contextBridge.exposeInMainWorld('clinicAPI', {
   verifyPin: (pin) => ipcRenderer.invoke('clinic:verifyPin', pin),
   getSession: () => ipcRenderer.invoke('clinic:getSession'),
   changeOwnPin: (currentPin, newPin) => ipcRenderer.invoke('clinic:changeOwnPin', { currentPin, newPin }),
+  recoverOwnerPinWithCode: (installationCode, newPin) =>
+    ipcRenderer.invoke('clinic:recoverOwnerPinWithCode', { installationCode, newPin }),
   signOut: () => ipcRenderer.invoke('clinic:signOut'),
   setAppMode: (mode) => ipcRenderer.invoke('clinic:setAppMode', mode),
   getSetupClaimToken: () => ipcRenderer.invoke('clinic:getSetupClaimToken'),

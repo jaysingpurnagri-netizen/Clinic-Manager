@@ -22,6 +22,7 @@ const {
   isValidLogoDataUrl,
   migrateStaffPins,
   normalizeInstallationCode,
+  recoverOwnerPinWithCode,
   sanitizeLogoDataUrl,
   sanitizePublicConfig,
   sanitizeQueueForPublic,
@@ -903,6 +904,48 @@ function registerIpcHandlers() {
       clientIp: 'electron-host',
     });
     return { ok: true, user: activeElectronSession };
+  });
+
+  ipcMain.handle('clinic:recoverOwnerPinWithCode', (event, { installationCode, newPin } = {}) => {
+    if (!isFromMainWindow(event)) return { ok: false, error: 'FORBIDDEN' };
+    const lockKeys = ['recover-ipc', 'recover-global'];
+    const lockedSec = checkPinLockout(queryOne, lockKeys);
+    if (lockedSec > 0) {
+      return { ok: false, error: 'RATE_LIMITED', retryAfterSeconds: lockedSec };
+    }
+
+    const result = recoverOwnerPinWithCode({
+      queryAll,
+      queryOne,
+      execSql,
+      installationCode,
+      newPin,
+      clientIp: 'electron-host',
+      createPreResetBackup: () => {
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        atomicWriteFileSync(
+          path.join(BACKUP_DIR, `pre-pin-reset-${stamp}.clinicbak`),
+          dbAdapter.exportEncryptedBackupBytes()
+        );
+      },
+    });
+
+    if (!result.ok) {
+      if (result.error === 'INVALID_INSTALLATION_CODE') {
+        const failLock = recordPinFailure(queryOne, execSql, lockKeys);
+        recordSecurityAudit(execSql, 'OWNER_PIN_RECOVERY_FAILED', {
+          clientIp: 'electron-host',
+          detail: { reason: 'INVALID_INSTALLATION_CODE' },
+        });
+        if (failLock > 0) {
+          return { ok: false, error: 'RATE_LIMITED', retryAfterSeconds: failLock };
+        }
+      }
+      return { ok: false, error: result.error };
+    }
+
+    activeElectronSession = null;
+    return { ok: true };
   });
 
   ipcMain.handle('clinic:signOut', (event) => {

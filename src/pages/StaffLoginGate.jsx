@@ -1,7 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { Lock, Languages, Sun, Moon, Stethoscope, Delete, KeyRound, ShieldCheck, X, Copy, Link2, FlaskConical } from 'lucide-react';
+import { Lock, Languages, Sun, Moon, Stethoscope, Delete, KeyRound, ShieldCheck, X, Link2, FlaskConical } from 'lucide-react';
 import { translations } from '../i18n/translations';
-import { validateNewStaffPin } from '../utils/clinicLogic';
+import {
+  formatInstallationCodeInput,
+  isValidInstallationCode,
+  normalizeInstallationCode,
+  validateNewStaffPin,
+} from '../utils/clinicLogic';
 import { PWAInstallButton } from '../components/PWAInstallButton';
 import { ConnectedDevicesButton } from '../components/ConnectedDevicesModal';
 
@@ -28,7 +33,11 @@ export default function StaffLoginGate({
   const [cooldownSeconds, setCooldownSeconds] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [showPinHelp, setShowPinHelp] = useState(false);
-  const [copiedCmd, setCopiedCmd] = useState('');
+  const [recoveryCode, setRecoveryCode] = useState('');
+  const [recoveryNewPin, setRecoveryNewPin] = useState('');
+  const [recoveryConfirmPin, setRecoveryConfirmPin] = useState('');
+  const [recoveryError, setRecoveryError] = useState('');
+  const [recoveryBusy, setRecoveryBusy] = useState(false);
 
   // LAN device pairing state
   const [pairingNeeded, setPairingNeeded] = useState(
@@ -82,22 +91,79 @@ export default function StaffLoginGate({
     return () => clearInterval(timer);
   }, [cooldownSeconds]);
 
+  const closeRecoveryModal = () => {
+    setShowPinHelp(false);
+    setRecoveryCode('');
+    setRecoveryNewPin('');
+    setRecoveryConfirmPin('');
+    setRecoveryError('');
+  };
+
   useEffect(() => {
     if (!showPinHelp) return undefined;
     const onKeyDown = (e) => {
-      if (e.key === 'Escape') setShowPinHelp(false);
+      if (e.key === 'Escape' && !recoveryBusy) {
+        closeRecoveryModal();
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [showPinHelp]);
+  }, [showPinHelp, recoveryBusy]);
 
-  const handleCopyCommand = async (id, text) => {
+  const handleRecoverOwnerPin = async (e) => {
+    e.preventDefault();
+    if (recoveryBusy) return;
+    const normalizedCode = normalizeInstallationCode(recoveryCode);
+    if (!isValidInstallationCode(normalizedCode)) {
+      setRecoveryError(t.recoveryInvalidCodeFormatError);
+      return;
+    }
+    const pinCheck = validateNewStaffPin(recoveryNewPin);
+    if (!pinCheck.ok) {
+      setRecoveryError(pinCheck.error === 'PIN_TOO_TRIVIAL' ? t.pinTooTrivialError : t.pinTooWeakError);
+      return;
+    }
+    if (recoveryNewPin.trim() !== recoveryConfirmPin.trim()) {
+      setRecoveryError(t.pinMismatchError);
+      return;
+    }
+
+    setRecoveryBusy(true);
+    setRecoveryError('');
     try {
-      await navigator.clipboard?.writeText(text);
-      setCopiedCmd(id);
-      setTimeout(() => setCopiedCmd(''), 2000);
+      const res = await api.recoverOwnerPinWithCode?.(normalizedCode, pinCheck.pin);
+      if (res?.ok) {
+        closeRecoveryModal();
+        setPin('');
+        setError('');
+        setCooldownSeconds(0);
+        showToast?.(t.ownerPinRecoveredToast, 'success');
+        await onRefreshBootstrap?.();
+      } else if (res?.error === 'INVALID_INSTALLATION_CODE') {
+        setRecoveryError(t.recoveryInvalidCodeError);
+      } else if (res?.error === 'RATE_LIMITED') {
+        const waitSec = Math.max(10, Number(res.retryAfterSeconds) || 60);
+        setCooldownSeconds(waitSec);
+        setRecoveryError(`${t.loginRateLimited} (${t.retryCooldownPrefix} ${waitSec}${t.secondsUnit})`);
+      } else if (res?.error === 'DEVICE_PAIRING_REQUIRED') {
+        setPairingNeeded(true);
+        closeRecoveryModal();
+        setError(t.pairingRequiredError);
+      } else if (res?.error === 'PIN_TOO_TRIVIAL') {
+        setRecoveryError(t.pinTooTrivialError);
+      } else if (res?.error === 'PIN_TOO_WEAK') {
+        setRecoveryError(t.pinTooWeakError);
+      } else if (res?.error === 'DUPLICATE_PIN') {
+        setRecoveryError(t.duplicatePinError);
+      } else if (res?.error === 'NETWORK_ERROR' || res?.error === 'SERVER_ERROR') {
+        setRecoveryError(t.networkLoginError || t.genericSaveError);
+      } else {
+        setRecoveryError(t.genericSaveError);
+      }
     } catch {
-      // ignore clipboard errors
+      setRecoveryError(t.genericSaveError);
+    } finally {
+      setRecoveryBusy(false);
     }
   };
 
@@ -472,7 +538,10 @@ export default function StaffLoginGate({
             <div className="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 text-center">
               <button
                 type="button"
-                onClick={() => setShowPinHelp(true)}
+                onClick={() => {
+                  setRecoveryError('');
+                  setShowPinHelp(true);
+                }}
                 className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-teal-700 dark:hover:text-teal-300"
               >
                 <KeyRound className="w-3.5 h-3.5" />
@@ -601,7 +670,10 @@ export default function StaffLoginGate({
           aria-labelledby="forgot-owner-pin-title"
           className="fixed inset-0 z-50 bg-slate-950/70 flex items-center justify-center p-4 overflow-y-auto"
         >
-          <div className="max-w-lg w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-4 shadow-xl">
+          <form
+            onSubmit={handleRecoverOwnerPin}
+            className="max-w-lg w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-4 shadow-xl"
+          >
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-2.5">
                 <div className="w-9 h-9 rounded-lg bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-400 flex items-center justify-center shrink-0">
@@ -613,9 +685,10 @@ export default function StaffLoginGate({
               </div>
               <button
                 type="button"
+                disabled={recoveryBusy}
                 aria-label={t.close}
-                onClick={() => setShowPinHelp(false)}
-                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+                onClick={closeRecoveryModal}
+                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -630,39 +703,98 @@ export default function StaffLoginGate({
               <span>{t.forgotOwnerPinSafeNote}</span>
             </div>
 
-            <div className="space-y-3 text-xs">
-              {[
-                { id: 'cli', label: t.forgotOwnerPinStepCli, cmd: 'npm run reset-owner-pin -- 592841' },
-                { id: 'exe', label: t.forgotOwnerPinStepExe, cmd: '"Clinic Manager.exe" --reset-owner-pin=592841' },
-                { id: 'env', label: t.forgotOwnerPinStepEnv, cmd: 'RESET_OWNER_PIN=592841' },
-              ].map((item) => (
-                <div key={item.id} className="space-y-1">
-                  <div className="font-semibold text-slate-700 dark:text-slate-200">{item.label}</div>
-                  <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 font-mono text-[11px] overflow-x-auto">
-                    <code className="whitespace-nowrap">{item.cmd}</code>
-                    <button
-                      type="button"
-                      onClick={() => handleCopyCommand(item.id, item.cmd)}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-sans font-medium rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 shrink-0"
-                    >
-                      <Copy className="w-3 h-3" />
-                      <span>{copiedCmd === item.id ? '✓' : t.copyBtn}</span>
-                    </button>
-                  </div>
+            <div className="space-y-3">
+              <div>
+                <label htmlFor="recovery-install-code" className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1">
+                  {t.recoveryInstallCodeLabel}
+                </label>
+                <input
+                  id="recovery-install-code"
+                  type="text"
+                  autoFocus
+                  autoComplete="off"
+                  spellCheck={false}
+                  maxLength={19}
+                  value={recoveryCode}
+                  onChange={(e) => {
+                    setRecoveryCode(formatInstallationCodeInput(e.target.value));
+                    setRecoveryError('');
+                  }}
+                  placeholder={t.recoveryInstallCodePlaceholder}
+                  className="w-full px-3 py-2.5 text-center text-xs sm:text-sm font-mono tracking-[0.12em] sm:tracking-[0.2em] uppercase rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-teal-500"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="recovery-new-pin" className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1">
+                    {t.recoveryNewPinLabel}
+                  </label>
+                  <input
+                    id="recovery-new-pin"
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={8}
+                    value={recoveryNewPin}
+                    onChange={(e) => {
+                      setRecoveryNewPin(e.target.value.replace(/\D/g, '').slice(0, 8));
+                      setRecoveryError('');
+                    }}
+                    placeholder="592841"
+                    className="w-full px-3 py-2 text-sm font-mono tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-teal-500"
+                  />
                 </div>
-              ))}
+
+                <div>
+                  <label htmlFor="recovery-confirm-pin" className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1">
+                    {t.recoveryConfirmPinLabel}
+                  </label>
+                  <input
+                    id="recovery-confirm-pin"
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={8}
+                    value={recoveryConfirmPin}
+                    onChange={(e) => {
+                      setRecoveryConfirmPin(e.target.value.replace(/\D/g, '').slice(0, 8));
+                      setRecoveryError('');
+                    }}
+                    placeholder="592841"
+                    className="w-full px-3 py-2 text-sm font-mono tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-teal-500"
+                  />
+                </div>
+              </div>
             </div>
 
-            <div className="pt-2 flex justify-end">
+            {recoveryError && (
+              <div role="alert" className="text-xs text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 rounded-lg px-3 py-2">
+                {recoveryError}
+              </div>
+            )}
+
+            <div className="pt-2 flex items-center justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setShowPinHelp(false)}
-                className="px-4 py-2 text-xs font-semibold rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:opacity-90"
+                disabled={recoveryBusy}
+                onClick={closeRecoveryModal}
+                className="px-4 py-2 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
               >
                 {t.close}
               </button>
+              <button
+                type="submit"
+                disabled={
+                  recoveryBusy ||
+                  normalizeInstallationCode(recoveryCode).length !== 16 ||
+                  !recoveryNewPin ||
+                  !recoveryConfirmPin
+                }
+                className="px-4 py-2 text-xs font-semibold rounded-lg bg-teal-600 hover:bg-teal-700 text-white transition-colors disabled:opacity-50"
+              >
+                {recoveryBusy ? t.recoveryResettingBtn : t.recoveryResetBtn}
+              </button>
             </div>
-          </div>
+          </form>
         </div>
       )}
 

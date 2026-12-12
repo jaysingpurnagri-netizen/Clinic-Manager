@@ -1,4 +1,4 @@
-import { getTodayIsoDate, isExplicitTvRoute } from './clinicLogic';
+import { classifyServerProbeResponse, getTodayIsoDate, isExplicitTvRoute } from './clinicLogic';
 
 const DEVICE_STORAGE_KEY = 'clinic_paired_device_v1';
 const TV_PINNED_STORAGE_KEY = 'clinic_tv_pinned_v1';
@@ -29,6 +29,7 @@ let cachedTvToken = null;
 let lastBootstrap = null;
 let serverProbePromise = null;
 let serverReachable = false;
+let staticHostDetected = false;
 let wsInstance = null;
 let wsReconnectTimer = null;
 let wsCustomOrigin = null;
@@ -242,42 +243,71 @@ export function connectSyncWebSocket(customOrigin = null) {
   };
 }
 
+async function attemptBootstrapProbe(timeoutMs = 10000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const devCred = loadStoredDeviceCredential();
+    const res = await fetch('/api/public/bootstrap', {
+      signal: controller.signal,
+      cache: 'no-store',
+      headers: {
+        Accept: 'application/json',
+        ...(devCred ? { 'X-Clinic-Device': devCred } : {}),
+      },
+    });
+    const contentType = res.headers.get('content-type') || '';
+    const outcome = classifyServerProbeResponse({
+      status: res.status,
+      contentType,
+      previouslyReachable: serverReachable,
+    });
+    if (outcome === 'server' && res.ok) {
+      const data = await res.json();
+      return { outcome: 'server', data };
+    }
+    return { outcome, data: null };
+  } catch {
+    return {
+      outcome: classifyServerProbeResponse({
+        networkError: true,
+        previouslyReachable: serverReachable,
+      }),
+      data: null,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function probeServerAvailable() {
   if (typeof window === 'undefined' || window.clinicAPI?.isElectron) return false;
   if (serverReachable) return true;
+  if (staticHostDetected) return false;
   if (serverProbePromise) return serverProbePromise;
 
   serverProbePromise = (async () => {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 2500);
-    try {
-      const devCred = loadStoredDeviceCredential();
-      const res = await fetch('/api/public/bootstrap', {
-        signal: controller.signal,
-        headers: {
-          Accept: 'application/json',
-          ...(devCred ? { 'X-Clinic-Device': devCred } : {}),
-        },
-      });
-      const contentType = res.headers.get('content-type') || '';
-      if (res.ok && contentType.includes('application/json')) {
-        const data = await res.json();
-        lastBootstrap = data;
-        if (data?.tvToken) cachedTvToken = data.tvToken;
-        serverReachable = true;
-        connectSyncWebSocket();
-        return true;
-      }
-      serverReachable = false;
-      serverProbePromise = null;
-      return false;
-    } catch {
-      serverReachable = false;
-      serverProbePromise = null;
-      return false;
-    } finally {
-      clearTimeout(timer);
+    let result = await attemptBootstrapProbe(10000);
+    if (result.outcome === 'retry') {
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      result = await attemptBootstrapProbe(10000);
     }
+
+    if (result.outcome === 'server' && result.data) {
+      lastBootstrap = result.data;
+      if (result.data?.tvToken) cachedTvToken = result.data.tvToken;
+      serverReachable = true;
+      connectSyncWebSocket();
+      return true;
+    }
+
+    if (result.outcome === 'static_host') {
+      staticHostDetected = true;
+      return false;
+    }
+
+    serverProbePromise = null;
+    return false;
   })();
 
   return serverProbePromise;
@@ -303,6 +333,7 @@ async function apiFetch(url, options = {}) {
   try {
     const res = await fetch(url, {
       ...options,
+      cache: options.cache || 'no-store',
       credentials: options.credentials || 'same-origin',
       headers,
     });
@@ -318,7 +349,8 @@ async function apiFetch(url, options = {}) {
     const isAuthProbe =
       url.endsWith('/api/auth/login') ||
       url.endsWith('/api/auth/change-pin') ||
-      url.endsWith('/api/auth/session');
+      url.endsWith('/api/auth/session') ||
+      url.endsWith('/api/auth/recover-owner-pin');
     if (res.status === 401 && !isAuthProbe) {
       authToken = null;
       unauthorizedListeners.forEach((cb) => cb());
@@ -443,6 +475,16 @@ export const serverClinicAPI = {
     });
     if (res?.ok && res.token) {
       setAuthToken(res.token);
+    }
+    return res;
+  },
+  async recoverOwnerPinWithCode(installationCode, newPin) {
+    const res = await apiFetch('/api/auth/recover-owner-pin', {
+      method: 'POST',
+      body: JSON.stringify({ installationCode, newPin }),
+    });
+    if (res?.ok) {
+      setAuthToken(null);
     }
     return res;
   },

@@ -25,6 +25,9 @@ import {
 } from './networkSyncClient';
 
 const DB_STORAGE_KEY = 'clinic_manager_sqlite_v1';
+const IDB_NAME = 'clinic_manager_idb_v1';
+const IDB_STORE = 'sqlite_db';
+const IDB_KEY = 'main';
 const CHANNEL_NAME = 'clinic-manager-sync';
 const MAX_RESTORE_BYTES = 10 * 1024 * 1024;
 const REQUIRED_SQLITE_TABLES = [
@@ -199,19 +202,124 @@ function base64ToUint8(b64) {
   return bytes;
 }
 
-function persistBrowserDb() {
-  if (!dbInstance) return;
+let idbWriteQueue = Promise.resolve({ ok: true });
+let lastPersistResult = { ok: true };
+
+function openBrowserIdb() {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') {
+      reject(new Error('INDEXEDDB_UNAVAILABLE'));
+      return;
+    }
+    const req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(IDB_STORE)) {
+        db.createObjectStore(IDB_STORE);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error('INDEXEDDB_OPEN_FAILED'));
+  });
+}
+
+async function readDbFromIndexedDb() {
   try {
-    const exported = dbInstance.export();
-    localStorage.setItem(DB_STORAGE_KEY, uint8ToBase64(exported));
+    const db = await openBrowserIdb();
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const store = tx.objectStore(IDB_STORE);
+      const getReq = store.get(IDB_KEY);
+      getReq.onsuccess = () => {
+        const val = getReq.result;
+        if (val instanceof Uint8Array) resolve(val);
+        else if (val instanceof ArrayBuffer) resolve(new Uint8Array(val));
+        else resolve(null);
+      };
+      getReq.onerror = () => reject(getReq.error || new Error('INDEXEDDB_READ_FAILED'));
+      tx.oncomplete = () => db.close();
+      tx.onabort = () => db.close();
+    });
   } catch {
-    // ignore quota errors
+    return null;
   }
+}
+
+async function writeDbToIndexedDb(bytes) {
+  const db = await openBrowserIdb();
+  return await new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    const store = tx.objectStore(IDB_STORE);
+    store.put(bytes, IDB_KEY);
+    tx.oncomplete = () => {
+      db.close();
+      resolve(true);
+    };
+    tx.onerror = () => {
+      db.close();
+      reject(tx.error || new Error('INDEXEDDB_WRITE_FAILED'));
+    };
+    tx.onabort = () => {
+      db.close();
+      reject(tx.error || new Error('INDEXEDDB_ABORTED'));
+    };
+  });
+}
+
+function persistBrowserDb() {
+  if (!dbInstance) return Promise.resolve({ ok: true });
+  const exported = dbInstance.export();
+  let lsSaved = false;
+  if (exported.length <= 2_400_000) {
+    try {
+      localStorage.setItem(DB_STORAGE_KEY, uint8ToBase64(exported));
+      lsSaved = true;
+    } catch {
+      lsSaved = false;
+    }
+  }
+  const job = idbWriteQueue
+    .catch(() => ({ ok: true }))
+    .then(async () => {
+      try {
+        await writeDbToIndexedDb(exported);
+        lastPersistResult = { ok: true };
+        return lastPersistResult;
+      } catch (err) {
+        if (lsSaved) {
+          lastPersistResult = { ok: true };
+          return lastPersistResult;
+        }
+        lastPersistResult = {
+          ok: false,
+          error: 'BROWSER_STORAGE_FAILED',
+          detail: err?.message || 'Storage quota exceeded',
+        };
+        return lastPersistResult;
+      }
+    });
+  idbWriteQueue = job;
+  return job;
+}
+
+async function flushBrowserPersist() {
+  const res = await idbWriteQueue;
+  return res || lastPersistResult;
 }
 
 async function reloadDbFromStorage() {
   if (!SQLRef) return;
-  const saved = localStorage.getItem(DB_STORAGE_KEY);
+  const idbBytes = await readDbFromIndexedDb();
+  if (idbBytes && idbBytes.length > 0) {
+    dbInstance = new SQLRef.Database(idbBytes);
+    return;
+  }
+  let saved = null;
+  try {
+    saved = localStorage.getItem(DB_STORAGE_KEY);
+  } catch {
+    saved = null;
+  }
   if (saved) {
     dbInstance = new SQLRef.Database(base64ToUint8(saved));
   }
@@ -622,17 +730,32 @@ async function ensureBrowserDb() {
       SQLRef = await initSqlJs({
         locateFile: () => '/sql-wasm.wasm',
       });
-      const saved = localStorage.getItem(DB_STORAGE_KEY);
-      if (saved) {
+      const idbBytes = await readDbFromIndexedDb();
+      if (idbBytes && idbBytes.length > 0) {
         try {
-          dbInstance = new SQLRef.Database(base64ToUint8(saved));
+          dbInstance = new SQLRef.Database(idbBytes);
         } catch {
           dbInstance = new SQLRef.Database();
         }
       } else {
-        dbInstance = new SQLRef.Database();
+        let saved = null;
+        try {
+          saved = localStorage.getItem(DB_STORAGE_KEY);
+        } catch {
+          saved = null;
+        }
+        if (saved) {
+          try {
+            dbInstance = new SQLRef.Database(base64ToUint8(saved));
+          } catch {
+            dbInstance = new SQLRef.Database();
+          }
+        } else {
+          dbInstance = new SQLRef.Database();
+        }
       }
       seedBrowserDatabase();
+      await flushBrowserPersist();
       getChannel();
       return dbInstance;
     })();
@@ -646,8 +769,8 @@ function queryConfig() {
     ...cfg,
     logo_data_url: sanitizeLogoDataUrl(cfg?.logo_data_url),
     signature_data_url: sanitizeLogoDataUrl(cfg?.signature_data_url),
-    data_dir: 'Browser Offline SQLite (localStorage)',
-    db_path: 'clinic.db (WebAssembly SQLite)',
+    data_dir: 'Browser Offline SQLite (IndexedDB)',
+    db_path: 'clinic.db (Browser IndexedDB SQLite)',
   };
 }
 
@@ -778,7 +901,11 @@ const browserClinicAPI = {
         payload?.is_setup_complete ? 1 : 0,
       ]
     );
-    return notifyConfigChange();
+    const persisted = await flushBrowserPersist();
+    if (!persisted.ok) {
+      return { ok: false, error: 'BROWSER_STORAGE_FAILED' };
+    }
+    return { ok: true, ...notifyConfigChange() };
   },
   async verifyPin(pin) {
     await ensureBrowserDb();
@@ -796,7 +923,7 @@ const browserClinicAPI = {
       }
       return { ok: false, error: 'INVALID_PIN' };
     }
-    const staffRows = queryAll('SELECT id, name, role, pin FROM staff');
+    const staffRows = queryAll('SELECT id, name, role, pin, COALESCE(must_change_pin, 0) AS must_change_pin FROM staff');
     const matched = staffRows.find((row) => verifyBrowserPin(cleanPin, row.pin));
     if (!matched) {
       browserLoginFailures.count += 1;
@@ -811,6 +938,7 @@ const browserClinicAPI = {
     browserLoginFailures.lockedUntil = 0;
     if (!String(matched.pin || '').startsWith('sha256$')) {
       execSql('UPDATE staff SET pin = ? WHERE id = ?', [hashBrowserPin(cleanPin), matched.id]);
+      await flushBrowserPersist();
     }
     const userObj = {
       id: matched.id,
@@ -851,9 +979,71 @@ const browserClinicAPI = {
       return { ok: false, error: 'DUPLICATE_PIN' };
     }
     execSql('UPDATE staff SET pin = ?, must_change_pin = 0 WHERE id = ?', [hashBrowserPin(check.pin), target.id]);
+    const persisted = await flushBrowserPersist();
+    if (!persisted.ok) {
+      return { ok: false, error: 'BROWSER_STORAGE_FAILED' };
+    }
     const updatedUser = { id: target.id, name: target.name, role: target.role, must_change_pin: false };
     browserSessionUser = updatedUser;
     return { ok: true, user: updatedUser };
+  },
+  async recoverOwnerPinWithCode(installationCode, newPin) {
+    await ensureBrowserDb();
+    const now = Date.now();
+    if (browserLoginFailures.lockedUntil > now) {
+      return {
+        ok: false,
+        error: 'RATE_LIMITED',
+        retryAfterSeconds: Math.max(1, Math.ceil((browserLoginFailures.lockedUntil - now) / 1000)),
+      };
+    }
+
+    const normalizedInput = normalizeInstallationCode(installationCode);
+    const cfg = queryOne('SELECT installation_code FROM clinic_config WHERE id = 1');
+    const storedCode = normalizeInstallationCode(cfg?.installation_code);
+    const matches =
+      isValidInstallationCode(normalizedInput) &&
+      isValidInstallationCode(storedCode) &&
+      timingSafeHexEqual(normalizedInput, storedCode);
+
+    if (!matches) {
+      browserLoginFailures.count += 1;
+      if (browserLoginFailures.count >= 5) {
+        browserLoginFailures.lockedUntil = now + 5 * 60 * 1000;
+        browserLoginFailures.count = 0;
+        return { ok: false, error: 'RATE_LIMITED', retryAfterSeconds: 300 };
+      }
+      return { ok: false, error: 'INVALID_INSTALLATION_CODE' };
+    }
+
+    const check = validateNewStaffPin(newPin);
+    if (!check.ok) {
+      return { ok: false, error: check.error || 'PIN_TOO_WEAK' };
+    }
+
+    const nonOwners = queryAll("SELECT id, pin FROM staff WHERE role != 'OWNER'");
+    if (nonOwners.some((r) => verifyBrowserPin(check.pin, r.pin))) {
+      return { ok: false, error: 'DUPLICATE_PIN' };
+    }
+
+    const owner = queryOne("SELECT id, name, role FROM staff WHERE role = 'OWNER' ORDER BY id ASC LIMIT 1");
+    if (owner) {
+      execSql('UPDATE staff SET pin = ?, must_change_pin = 0 WHERE id = ?', [hashBrowserPin(check.pin), owner.id]);
+    } else {
+      execSql("INSERT INTO staff (name, role, pin, must_change_pin) VALUES ('Clinic Owner', 'OWNER', ?, 0)", [
+        hashBrowserPin(check.pin),
+      ]);
+    }
+
+    const persisted = await flushBrowserPersist();
+    if (!persisted.ok) {
+      return { ok: false, error: 'BROWSER_STORAGE_FAILED' };
+    }
+
+    browserLoginFailures.count = 0;
+    browserLoginFailures.lockedUntil = 0;
+    browserSessionUser = null;
+    return { ok: true };
   },
   async createPairingCode() {
     return { ok: false, error: 'SERVER_REQUIRED' };
@@ -907,6 +1097,10 @@ const browserClinicAPI = {
     } else {
       execSql('INSERT INTO staff (name, role, pin, must_change_pin) VALUES (?, ?, ?, 0)', [name, role, hashBrowserPin(pin)]);
     }
+    const persisted = await flushBrowserPersist();
+    if (!persisted.ok) {
+      return { ok: false, error: 'BROWSER_STORAGE_FAILED' };
+    }
     return queryAll('SELECT id, name, role, COALESCE(must_change_pin, 0) AS must_change_pin, created_at FROM staff ORDER BY id ASC');
   },
   async deleteStaff(id) {
@@ -917,6 +1111,10 @@ const browserClinicAPI = {
       if (owners && owners.cnt <= 1) return { ok: false, error: 'LAST_OWNER' };
     }
     execSql('DELETE FROM staff WHERE id = ?', [id]);
+    const persisted = await flushBrowserPersist();
+    if (!persisted.ok) {
+      return { ok: false, error: 'BROWSER_STORAGE_FAILED' };
+    }
     return { ok: true, staff: queryAll('SELECT id, name, role, created_at FROM staff ORDER BY id ASC') };
   },
   async lookupPatientByMobile(mobile) {
@@ -986,6 +1184,10 @@ const browserClinicAPI = {
        WHERE q.visit_date = ? AND q.token_number = ?`,
       [visitDate, nextToken]
     );
+    const persisted = await flushBrowserPersist();
+    if (!persisted.ok) {
+      return { ok: false, error: 'BROWSER_STORAGE_FAILED' };
+    }
     const queueState = notifyQueueChange();
     return { token, patient, queueState };
   },
@@ -1091,6 +1293,10 @@ const browserClinicAPI = {
         [name, diagnosis, JSON.stringify(meds), advice, followupDays]
       );
     }
+    const persisted = await flushBrowserPersist();
+    if (!persisted.ok) {
+      return { ok: false, error: 'BROWSER_STORAGE_FAILED' };
+    }
     const templates = queryAll('SELECT * FROM rx_templates ORDER BY id DESC');
     return { ok: true, template: templates[0] || null, templates };
   },
@@ -1098,6 +1304,10 @@ const browserClinicAPI = {
     await ensureBrowserDb();
     ensureBrowserRxTemplatesTable();
     execSql('DELETE FROM rx_templates WHERE id = ?', [Number(id)]);
+    const persisted = await flushBrowserPersist();
+    if (!persisted.ok) {
+      return { ok: false, error: 'BROWSER_STORAGE_FAILED' };
+    }
     return { ok: true, templates: queryAll('SELECT * FROM rx_templates ORDER BY id DESC') };
   },
   async getConsultationDetails(queueId) {
@@ -1323,6 +1533,10 @@ const browserClinicAPI = {
       }
       dbInstance.run('COMMIT');
       persistBrowserDb();
+      const persisted = await flushBrowserPersist();
+      if (!persisted.ok) {
+        return { ok: false, error: 'BROWSER_STORAGE_FAILED' };
+      }
       const prescription = queryOne('SELECT * FROM prescriptions WHERE id = ?', [rxId]);
       const queueState = notifyQueueChange();
       return { ok: true, rxId, prescription, medicineCharges: roundedMedCharges, queueState };
@@ -1379,11 +1593,19 @@ const browserClinicAPI = {
         ]
       );
     }
+    const persisted = await flushBrowserPersist();
+    if (!persisted.ok) {
+      return { ok: false, error: 'BROWSER_STORAGE_FAILED' };
+    }
     return queryAll('SELECT * FROM medicines ORDER BY name ASC');
   },
   async deleteMedicine(id) {
     await ensureBrowserDb();
     execSql('DELETE FROM medicines WHERE id = ?', [id]);
+    const persisted = await flushBrowserPersist();
+    if (!persisted.ok) {
+      return { ok: false, error: 'BROWSER_STORAGE_FAILED' };
+    }
     return queryAll('SELECT * FROM medicines ORDER BY name ASC');
   },
   async getPendingBills() {
@@ -1468,6 +1690,10 @@ const browserClinicAPI = {
     if (queueId) {
       execSql("UPDATE queue_tokens SET status = 'BILLED' WHERE id = ?", [queueId]);
       execSql('UPDATE prescriptions SET is_locked = 1 WHERE queue_id = ?', [queueId]);
+    }
+    const persisted = await flushBrowserPersist();
+    if (!persisted.ok) {
+      return { ok: false, error: 'BROWSER_STORAGE_FAILED' };
     }
     const bill = queryOne(
       `SELECT b.*, p.full_name, p.mobile FROM bills b JOIN patients p ON p.id = b.patient_id ORDER BY b.id DESC LIMIT 1`
@@ -1735,6 +1961,10 @@ const browserClinicAPI = {
       dbInstance = candidate;
       migrateBrowserStaffPins();
       persistBrowserDb();
+      const persisted = await flushBrowserPersist();
+      if (!persisted.ok) {
+        return { ok: false, error: 'BROWSER_STORAGE_FAILED' };
+      }
       notifyQueueChange();
       notifyConfigChange();
       return { ok: true };
@@ -1743,7 +1973,7 @@ const browserClinicAPI = {
     }
   },
   async openDataFolder() {
-    return { ok: true, dataDir: 'Browser Offline SQLite (localStorage)' };
+    return { ok: true, dataDir: 'Browser Offline SQLite (IndexedDB)' };
   },
   async getNetworkInfo() {
     return {
@@ -1841,6 +2071,7 @@ export function getClinicAPI() {
     'saveConfig',
     'verifyPin',
     'changeOwnPin',
+    'recoverOwnerPinWithCode',
     'createPairingCode',
     'redeemPairingCode',
     'listPairedDevices',

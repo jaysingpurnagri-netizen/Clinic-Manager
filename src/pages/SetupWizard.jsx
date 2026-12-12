@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Building2, Upload, Trash2, CheckCircle2, Languages, Sun, Moon, KeyRound, ShieldCheck, FlaskConical } from 'lucide-react';
+import { Building2, Upload, Trash2, CheckCircle2, Languages, Sun, Moon, KeyRound, ShieldCheck, FlaskConical, AlertTriangle } from 'lucide-react';
 import { translations } from '../i18n/translations';
 import {
   CLINIC_RX_NOTE_PRESETS,
@@ -120,6 +120,7 @@ export default function SetupWizard({
         else if (saved?.error === 'PIN_TOO_WEAK') showToast(t.pinTooWeakError, 'error');
         else if (saved?.error === 'PIN_TOO_TRIVIAL') showToast(t.pinTooTrivialError, 'error');
         else if (saved?.error === 'SETUP_CLAIM_CODE_REQUIRED') showToast(t.setupClaimCodeRequiredError, 'error');
+        else if (saved?.error === 'BROWSER_STORAGE_FAILED' || saved?.error === 'DB_PERSIST_FAILED') showToast(t.browserStorageFailedError, 'error');
         else showToast(t.genericSaveError, 'error');
         return;
       }
@@ -186,6 +187,16 @@ export default function SetupWizard({
               <span className="font-mono font-bold tracking-wider text-teal-700 dark:text-teal-300 tabular-nums">
                 {formatInstallationCode(config.installation_code)}
               </span>
+            </div>
+          )}
+
+          {bootstrap?.isHostedPreview && needsOwnerEnrollment && (
+            <div className="flex items-start gap-2.5 p-3.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200">
+              <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <div className="font-semibold">{t.hostedPreviewNoticeTitle}</div>
+                <p className="leading-relaxed opacity-95">{t.hostedPreviewNoticeDesc}</p>
+              </div>
             </div>
           )}
 

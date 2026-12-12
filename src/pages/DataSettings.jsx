@@ -63,7 +63,7 @@ export default function DataSettings({ lang, config, api, bootstrap, onSwitchMod
     if (res?.ok) {
       showToast(`${t.backupSuccessToast} (${res.filePath})`, 'success');
     } else if (!res?.canceled) {
-      showToast(t.genericSaveError, 'error');
+      showToast(res?.error === 'BROWSER_STORAGE_FAILED' ? t.browserStorageFailedError : t.genericSaveError, 'error');
     }
   };
 
@@ -164,6 +164,8 @@ export default function DataSettings({ lang, config, api, bootstrap, onSwitchMod
       showToast(t.pinTooTrivialError, 'error');
     } else if (updated?.error === 'PIN_TOO_WEAK' || updated?.error === 'INVALID_STAFF_INPUT') {
       showToast(t.pinFormatError, 'error');
+    } else if (updated?.error === 'BROWSER_STORAGE_FAILED' || updated?.error === 'DB_PERSIST_FAILED') {
+      showToast(t.browserStorageFailedError, 'error');
     } else {
       showToast(t.genericSaveError, 'error');
     }
@@ -234,6 +236,26 @@ export default function DataSettings({ lang, config, api, bootstrap, onSwitchMod
               <Database className="w-4 h-4 text-teal-600 dark:text-teal-400" />
               <h2 className="font-semibold text-base">{t.dataFolderTitle}</h2>
             </div>
+
+            {bootstrap?.isHostedPreview && (
+              <div className="p-3.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 space-y-2">
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                  <div className="space-y-1">
+                    <div className="font-semibold">{t.hostedPreviewNoticeTitle}</div>
+                    <p className="leading-relaxed opacity-95">{t.hostedPreviewNoticeDesc}</p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleBackupNow}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-amber-600 hover:bg-amber-700 text-white"
+                >
+                  <HardDriveDownload className="w-3.5 h-3.5" />
+                  <span>{t.hostedPreviewBackupCta}</span>
+                </button>
+              </div>
+            )}
 
             <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-mono break-all text-slate-600 dark:text-slate-300 space-y-1.5">
               <div>{config?.db_path || 'clinic.db'}</div>

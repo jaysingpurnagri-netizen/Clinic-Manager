@@ -5,6 +5,7 @@ const path = require('path');
 const express = require('express');
 const { WebSocketServer } = require('ws');
 const {
+  atomicWriteFileSync,
   checkPinLockout,
   clearPinLockout,
   getTodayIsoDate,
@@ -149,6 +150,86 @@ function applyOwnerPinReset(queryAll, queryOne, execSql, newPin) {
     action: 'inserted',
     ownerId: inserted ? inserted.id : null,
     ownerName: inserted ? inserted.name : 'Clinic Owner',
+  };
+}
+
+function recoverOwnerPinWithCode({
+  queryAll,
+  queryOne,
+  execSql,
+  installationCode,
+  newPin,
+  clientIp = 'local',
+  createPreResetBackup = null,
+}) {
+  const normalizedInput = normalizeInstallationCode(installationCode);
+  if (!isValidInstallationCode(normalizedInput)) {
+    return { ok: false, status: 400, error: 'INVALID_INSTALLATION_CODE' };
+  }
+
+  const cfg = queryOne('SELECT installation_code FROM clinic_config WHERE id = 1');
+  const storedCode = normalizeInstallationCode(cfg?.installation_code);
+  const inputBuf = Buffer.from(normalizedInput, 'utf8');
+  const storedBuf = Buffer.from(storedCode, 'utf8');
+  const codeMatches =
+    isValidInstallationCode(storedCode) &&
+    inputBuf.length === storedBuf.length &&
+    crypto.timingSafeEqual(inputBuf, storedBuf);
+
+  if (!codeMatches) {
+    return { ok: false, status: 401, error: 'INVALID_INSTALLATION_CODE' };
+  }
+
+  const pinCheck = validateNewPin(newPin);
+  if (!pinCheck.ok) {
+    return { ok: false, status: 400, error: pinCheck.error || 'PIN_TOO_WEAK' };
+  }
+
+  const nonOwners = queryAll("SELECT id, pin FROM staff WHERE role != 'OWNER'");
+  if (nonOwners.some((row) => verifyPin(pinCheck.pin, row.pin))) {
+    return { ok: false, status: 409, error: 'DUPLICATE_PIN' };
+  }
+
+  if (typeof createPreResetBackup === 'function') {
+    try {
+      createPreResetBackup();
+    } catch {
+      // ignore non-fatal pre-reset backup failure
+    }
+  }
+
+  const resetRes = applyOwnerPinReset(queryAll, queryOne, execSql, pinCheck.pin);
+  if (!resetRes.ok) {
+    return {
+      ok: false,
+      status: resetRes.error === 'DUPLICATE_PIN' ? 409 : 400,
+      error: resetRes.error || 'PIN_RESET_FAILED',
+    };
+  }
+
+  if (resetRes.ownerId) {
+    try {
+      execSql('UPDATE auth_sessions SET revoked_at = ? WHERE staff_id = ? AND revoked_at = 0', [
+        Date.now(),
+        resetRes.ownerId,
+      ]);
+    } catch {
+      // ignore if auth_sessions table does not exist in legacy test adapters
+    }
+  }
+
+  recordSecurityAudit(execSql, 'OWNER_PIN_RECOVERED_WITH_CODE', {
+    actorStaffId: resetRes.ownerId || null,
+    actorRole: 'OWNER',
+    clientIp,
+    detail: { action: resetRes.action },
+  });
+
+  return {
+    ok: true,
+    status: 200,
+    ownerId: resetRes.ownerId,
+    ownerName: resetRes.ownerName,
   };
 }
 
@@ -1652,6 +1733,67 @@ function attachClinicSyncServer(app, httpServer, dbAdapter, options = {}) {
     });
   });
 
+  app.post('/api/auth/recover-owner-pin', sensitiveRateLimit, (req, res) => {
+    const { ip, isHostAccess } = getRequestHostContext(req);
+    const lockKeys = [`recover-ip:${ip}`, 'recover-global'];
+    const lockedSec = checkPinLockout(queryOne, lockKeys);
+    if (lockedSec > 0) {
+      res.setHeader('Retry-After', String(lockedSec));
+      logSecurityEvent('RECOVERY_LOCKED_ATTEMPT', { ip });
+      return res.status(429).json({ ok: false, error: 'RATE_LIMITED', retryAfterSeconds: lockedSec });
+    }
+
+    if (!isHostAccess) {
+      const pairedDevice = verifyPairedDeviceCredential(req.headers['x-clinic-device']);
+      if (!pairedDevice) {
+        logSecurityEvent('RECOVERY_DEVICE_NOT_PAIRED', { ip });
+        return res.status(403).json({ ok: false, error: 'DEVICE_PAIRING_REQUIRED' });
+      }
+    }
+
+    const result = recoverOwnerPinWithCode({
+      queryAll,
+      queryOne,
+      execSql,
+      installationCode: req.body?.installationCode,
+      newPin: req.body?.newPin,
+      clientIp: ip,
+      createPreResetBackup: () => {
+        const dataInfo = typeof getDataInfo === 'function' ? getDataInfo() : null;
+        const dataDir = dataInfo?.data_dir || (dataInfo?.dbPath ? path.dirname(dataInfo.dbPath) : '');
+        if (dataDir && typeof exportEncryptedBackupBytes === 'function') {
+          const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+          const backupPath = path.join(dataDir, 'backups', `pre-pin-reset-${stamp}.clinicbak`);
+          atomicWriteFileSync(backupPath, exportEncryptedBackupBytes(''));
+        }
+      },
+    });
+
+    if (!result.ok) {
+      if (result.error === 'INVALID_INSTALLATION_CODE') {
+        const failLock = recordPinFailure(queryOne, execSql, lockKeys);
+        recordSecurityAudit(execSql, 'OWNER_PIN_RECOVERY_FAILED', {
+          clientIp: ip,
+          detail: { reason: 'INVALID_INSTALLATION_CODE' },
+        });
+        if (failLock > 0) {
+          res.setHeader('Retry-After', String(failLock));
+          return res.status(429).json({ ok: false, error: 'RATE_LIMITED', retryAfterSeconds: failLock });
+        }
+      }
+      return res.status(result.status || 400).json({ ok: false, error: result.error });
+    }
+
+    clearSessionCookie(req, res);
+    for (const [, meta] of clientMeta.entries()) {
+      if (meta.user && Number(meta.user.id) === Number(result.ownerId)) {
+        meta.user = null;
+        meta.role = null;
+      }
+    }
+    return res.json({ ok: true });
+  });
+
   app.post('/api/auth/logout', (req, res) => {
     const user = verifySessionToken(req);
     if (user?.authSource === 'cookie' && !isSafeCookieMutation(req)) {
@@ -2826,6 +2968,7 @@ module.exports = {
   migrateStaffPins,
   normalizeInstallationCode,
   normalizeRelayOrigin,
+  recoverOwnerPinWithCode,
   sanitizeLogoDataUrl,
   sanitizePublicConfig,
   sanitizeQueueForPublic,

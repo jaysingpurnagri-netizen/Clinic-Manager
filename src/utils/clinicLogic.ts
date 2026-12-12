@@ -284,6 +284,16 @@ export function formatInstallationCode(value: unknown): string {
   return `${norm.slice(0, 4)}-${norm.slice(4, 8)}-${norm.slice(8, 12)}-${norm.slice(12, 16)}`;
 }
 
+export function formatInstallationCodeInput(value: unknown): string {
+  const norm = normalizeInstallationCode(value).slice(0, INSTALLATION_CODE_LENGTH);
+  if (!norm) return '';
+  const groups: string[] = [];
+  for (let i = 0; i < norm.length; i += 4) {
+    groups.push(norm.slice(i, i + 4));
+  }
+  return groups.join('-');
+}
+
 export function generateInstallationCode(): string {
   const bytes = new Uint8Array(INSTALLATION_CODE_LENGTH);
   if (typeof globalThis.crypto?.getRandomValues === 'function') {
@@ -1591,4 +1601,31 @@ export function formatPatientTokenWhatsAppText(params: {
   return lines.filter((line) => line !== '').join('\n');
 }
 
+export type ServerProbeOutcome = 'server' | 'static_host' | 'retry';
 
+export function classifyServerProbeResponse(params: {
+  status?: number | null;
+  contentType?: string | null;
+  networkError?: boolean;
+  previouslyReachable?: boolean;
+}): ServerProbeOutcome {
+  if (params?.previouslyReachable) {
+    return 'server';
+  }
+  if (params?.networkError) {
+    return 'retry';
+  }
+  const status = Number(params?.status || 0);
+  const ct = String(params?.contentType || '').toLowerCase();
+  if (status >= 200 && status < 300 && ct.includes('application/json')) {
+    return 'server';
+  }
+  if (
+    status === 404 ||
+    status === 405 ||
+    (status >= 200 && status < 300 && ct.includes('text/html'))
+  ) {
+    return 'static_host';
+  }
+  return 'retry';
+}

@@ -481,7 +481,7 @@ export default function App() {
       {/* Compact Single-Row Top Navigation Bar (with responsive mobile tab strip < lg) */}
       <header className="sticky top-0 z-30 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 no-print">
         <div className="max-w-[1440px] mx-auto px-3 sm:px-4 h-14 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 shrink-0 min-w-0">
+          <div className="flex items-center gap-2 min-w-0 flex-1 lg:flex-initial">
             {config?.logo_data_url ? (
               <img
                 src={config.logo_data_url}
@@ -493,7 +493,7 @@ export default function App() {
                 <Stethoscope className="w-4 h-4" />
               </div>
             )}
-            <span className="font-bold text-sm sm:text-base tracking-tight whitespace-nowrap truncate max-w-[140px] xl:max-w-[180px]">
+            <span className="font-bold text-sm sm:text-base tracking-tight whitespace-nowrap truncate min-w-0 lg:max-w-[160px] xl:max-w-[180px]">
               {clinicTitle || t.appName}
             </span>
           </div>
@@ -540,7 +540,7 @@ export default function App() {
             <button
               type="button"
               onClick={toggleLang}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+              className="inline-flex items-center gap-1 px-2 sm:px-2.5 py-1.5 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
             >
               <Languages className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
               <span>{t.langToggleLabel}</span>
@@ -560,7 +560,7 @@ export default function App() {
               onClick={handleSignOut}
               aria-label={t.signOut}
               title={t.signOut}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 whitespace-nowrap"
             >
               <LogOut className="w-3.5 h-3.5" />
               <span className="hidden md:inline">{t.signOut}</span>
